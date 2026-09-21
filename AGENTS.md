@@ -1,72 +1,222 @@
 # Dead Air — Agent Rules (AGENTS.md)
 
-Read this file in full at the start of every session. It is the single source of truth for how to work on this project. CLAUDE.md only points here.
+Read this file in full at the start of every session. It is the operating source of truth for how to work on this project. `CLAUDE.md` only points here. For detailed design, read `docs/MASTER_GAME_PLAN.md`. For the current build state and next milestone, read `PROJECT_STATUS.md`.
 
 ## Project
 
-**Dead Air** — round-based elimination game on Roblox, framed as a twisted TV game show. Studio: Kipp. Developer: Ian (beginner in Roblox dev and Luau; explain briefly as you go).
+**Dead Air** — round-based elimination game on Roblox, framed as a twisted TV game show. Studio: Kipp. Developer: Ian.
 Project folder: `C:\Dev\DeadAir` (Rojo project, Git, private GitHub repo).
-Full design lives in the Master Game Planning Doc (a Claude Doc). If you need design details not in this file, ask Ian to paste the relevant section. Do not guess.
 
-Labels used in the design: **Established** = Ian decided. **Proposed** = a suggestion, not approved. **Undecided** = stop and ask.
+Labels used in project docs:
+- **Established** = Ian approved it. Build against it unless Ian later changes it.
+- **Proposed** = suggestion only. Do not silently treat it as final.
+- **Undecided** = stop and ask before building the dependent feature.
 
 ## Operating rules (non-negotiable)
 
-1. Default is read-only. Change nothing until Ian says "approved."
-2. Plan before building: inspect, explain the plan in plain English, wait for approval.
-3. Stay in scope. No refactors, renames, or "improvements" Ian didn't ask for.
-4. Flag conflicts with this file instead of silently resolving them.
+1. Default is read-only. Change nothing until Ian explicitly approves the planned batch.
+2. Plan before building: inspect, explain the plan in plain English, and wait for approval.
+3. Stay in scope. No unrelated refactors, renames, systems, monetization, progression, or mechanics.
+4. Flag conflicts with the docs instead of silently resolving them.
 5. Test what you build. Report results honestly, including errors and untested cases.
-6. Explain briefly. Ian is learning.
-7. Server-authoritative always: eliminations, votes, Airtime, XP, purchases, revives, and saves are never trusted from the client.
-8. Check official Roblox docs (create.roblox.com/docs) when unsure of an API. Don't guess.
-9. End every session with a short changelog: what changed, which files/instances, known issues, next step.
-10. Be token-efficient: read only the files you need, don't dump whole Studio trees, keep replies short.
+6. Explain briefly as you go; Ian is learning Roblox development and Luau.
+7. Server-authoritative always: eliminations, event outcomes, votes, Airtime, XP, purchases, revives, and saves are never trusted from the client. Clients send inputs only.
+8. Check official Roblox docs when unsure of an API. Do not guess.
+9. End each work session with a short changelog: what changed, which files/instances, tests run, known issues, next step.
+10. Be token-efficient: read only files needed for the task, avoid dumping full Studio trees, and prefer targeted inspection.
 
-## Rojo workflow (important)
+## Rojo workflow
 
 - **Scripts live in files. The world lives in Studio.**
-- Edit scripts only as files under `src/`. Rojo syncs them into Studio. Never create or edit scripts through Studio MCP; Rojo will overwrite those changes.
-- Use Studio MCP for: building/editing parts, models, lighting, UI layout if built in Studio, playtesting, and reading console output.
-- Folder mapping (confirm in `default.project.json`): `src/server` → ServerScriptService, `src/client` → StarterPlayerScripts, `src/shared` → ReplicatedStorage.
-- Ian runs `rojo serve` from the VS Code terminal and connects in Studio. If changes aren't appearing, tell him to check the connection before debugging code.
+- Edit scripts only as files under `src/`. Rojo syncs them into Studio. Never create or edit Rojo-managed scripts through Studio MCP.
+- Use Studio MCP for world/instance inspection and edits, lighting, models/parts, playtesting, runtime inspection, and Output/console reading.
+- Folder mapping (verify against `default.project.json` if changed): `src/server` → ServerScriptService, `src/client` → StarterPlayerScripts, `src/shared` → ReplicatedStorage.
+- Ian runs `rojo serve` from VS Code and connects Studio through the Rojo plugin.
 
 ## Git
 
-- Remind Ian to commit in GitHub Desktop after every approved, tested batch, with a one-line summary.
-- Before any risky or large change, tell Ian to commit first so there's a rollback point.
-- Never commit, push, or rewrite Git history yourself unless Ian asks.
+- Remind Ian to commit in GitHub Desktop after every approved, tested batch with a concise summary.
+- Before risky or large work, recommend a checkpoint commit first.
+- Never commit, push, force-push, or rewrite history unless Ian explicitly asks.
 
-## Code conventions
+## Code quality
 
-- Luau, one responsibility per ModuleScript, clear names, short comments explaining *why*.
-- Config values (timers, payouts, player counts) in one shared Config module, never hard-coded in logic.
-- Once StyLua and Selene are installed: run `stylua` and `selene` on changed files before saying a task is done, and fix what they report.
+- Luau; one responsibility per ModuleScript; clear names; short comments explaining *why*.
+- Config values such as timers, payouts, player counts, prices, and XP values belong in shared configuration, not hard-coded throughout logic.
+- StyLua and Selene are installed. Before saying code work is done, run the relevant formatting/lint checks and fix reported issues.
+- Current checks: `stylua --check src` and `selene src`.
 
-## Architecture (Established)
+## Core architecture (Established direction)
 
-- **Round manager** is the foundation: lobby → countdown → rounds → finale → rewards → back to lobby.
-- **Modular events:** each event is a self-contained module with the same interface (start / run / eliminate / cleanup). Adding an event must not require editing other events.
-- Random event each round (Proposed: no back-to-back repeats).
+- Round manager lifecycle: waiting room → countdown → host intro → rounds/events → finale/winner → rewards → reset.
+- Player states include alive, eliminated, spectating, and revived.
+- Events are modular/self-contained and must use a consistent interface so new events can be added without rewriting existing event logic.
+- Event selection is random and **the same event may not run twice consecutively**.
+- Server owns event outcomes and elimination decisions.
+- First implementation milestone is foundation only: shared types/config, match/player state, round lifecycle, event registry/interface, and an internal dummy/test event. Do not build real launch-event logic until that architecture is approved and validated.
 
 ## Game decisions (Established)
 
-- Twisted TV game show: bright glossy studio, creepy underneath. Cartoony eliminations, never gory.
-- 16–24 players per round; minimum 6 to start, then 30-second countdown. Match length 10–15 min.
-- Host: **Marty Sterling**, smooth laid-back veteran host who is secretly unhinged; the mask slips at the worst moments. Recorded voice lines + subtitles, on LED screens during rounds, walks on stage for the finale. Original character; never copy an existing character's look.
-- Launch events: Split or Steal, Vote-Off, Mystery Doors, Hot Mic, Marty Says, Red Light Green Light.
-- Comeback: "Marty's Mercy," random revives every few rounds, count scales with server size.
-- Currency: **Airtime**, paid per round survived + winner bonus (Proposed amounts: 10/round, 100 winner, 10 for joining). Rewards are Airtime + XP only.
-- Levels max 25 at launch; milestones unlock cosmetics, titles/nameplates, power-ups, Airtime bonuses.
-- Power-ups: small edge / defensive only. Purchases can help, never guarantee a win.
-- Paid revive: update 1, 250 Robux, once per round, blocked in final rounds.
-- Mobile and PC equal priority. Keep HUD clear of thumbstick and jump zones; touch buttons large enough to tap.
-- Simple waiting-room lobby. No separate tutorial; host explains each event in one sentence.
-- MVP target: late December 2026.
+### Match structure
 
-## Guardrails
+- Twisted TV game show: bright glossy studio with something creepy underneath; cartoony eliminations, never gory.
+- 16–24 target contestants; minimum 6 players to start; then a 30-second countdown. Match target: 10–15 minutes.
+- Simple waiting-room lobby. No separate tutorial; Marty explains each event briefly before it starts.
+- Last contestant standing wins.
+- Eliminated players spectate and may return through **Marty's Mercy**. Paid revive is not part of MVP.
 
-- Not in MVP unless Ian approves: trading, crates/gacha, multiple currencies, offline earnings, streaks, paid purchases of any kind.
-- Monetization (game passes = ownership checks; developer products = idempotent `ProcessReceipt`) waits for its own approval gate.
-- Saves (planned: ProfileStore) wait for their own approval gate. Never claim progress is saved when it isn't.
-- Undecided items stay undecided until Ian resolves them.
+### Host
+
+- **Marty Sterling**: smooth, laid-back veteran TV host who appears composed but is secretly unhinged; the mask slips at the worst moments.
+- Recorded voice lines plus subtitles.
+- Appears on studio LED screens during rounds and physically walks on stage for the finale.
+- Original character. Borrow only broad personality energy from references; never copy another character's visual design.
+
+### Launch events
+
+1. **Split or Steal**
+   - Randomly selects 2 players.
+   - Both secretly choose Split or Steal within 12 seconds.
+   - Split + Split: both survive.
+   - Split + Steal: Split player is eliminated; Steal player survives.
+   - Steal + Steal: both are eliminated.
+   - Power-ups may not reveal the opponent's choice.
+
+2. **Vote-Off**
+   - Only valid with at least 5 contestants remaining.
+   - Private vote; no self-voting; 15-second voting window.
+   - Highest vote total is eliminated.
+   - Ties go to a short runoff among tied contestants.
+
+3. **Mystery Doors**
+   - Door count scales with player count.
+   - At least one safe and one unsafe door.
+   - Server determines outcomes before resolution.
+   - Unsafe-door contestants are eliminated simultaneously.
+   - Do not display exact odds.
+
+4. **Hot Mic**
+   - One or more live microphones depending on player count.
+   - Hidden detonation timer; pass action has a short cooldown.
+   - Whoever holds a mic when it detonates is eliminated.
+   - At larger counts, use multiple microphones and/or cycles to maintain pacing.
+
+5. **Marty Says**
+   - Only obey commands prefixed by “Marty says.”
+   - Acting on a fake command or failing a valid command in time can eliminate the player.
+   - Sequence gets faster.
+   - Inputs must remain simple and fair on mobile.
+
+6. **Red Light, Green Light**
+   - Move toward the finish on green.
+   - Movement on red triggers elimination.
+   - Crossing the finish means survival.
+   - Anyone who fails to finish before the event timer expires is eliminated.
+   - No rule that arbitrarily eliminates the last successful finisher.
+
+### Airtime economy
+
+- Single launch currency: **Airtime**.
+- Participation: **10 Airtime**.
+- Each round survived: **12 Airtime**.
+- Reach final 3: **+25 Airtime**.
+- Win: **+100 Airtime**.
+- Airtime buys cosmetics and approved small-edge/defensive power-ups.
+
+### XP and levels
+
+- XP rewards:
+  - Participation: **25 XP**.
+  - Each round survived: **20 XP**.
+  - Reach final 3: **+50 XP**.
+  - Win: **+150 XP**.
+- Launch max level: **25**.
+- XP required for the next level: `100 + ((Level - 1) * 25)` for Levels 1–24.
+- Total XP from Level 1 to Level 25: **9,300 XP**.
+- Levels unlock cosmetics, titles/nameplates, access to power-ups, and Airtime bonuses.
+
+### Launch power-ups
+
+Functional items are deliberately small-edge/defensive and do **not** use rarity tiers.
+
+- **Second Chance** — +1 second on a compatible timed decision.
+- **Backstage Hint** — gives a small clue in compatible luck events, never the answer.
+- **Safety Pass** — blocks one supported non-final instant elimination where that event explicitly allows it.
+- **Quick Recovery** — slightly reduces a temporary slow/stun effect.
+
+Never add guaranteed correct choices, vote immunity, automatic Marty Says protection, permanent movement advantages, direct player deletion, or any purchase that guarantees a win.
+
+### Cosmetic rarity and price bands
+
+- **Common:** 100–250 Airtime.
+- **Rare:** 400–800 Airtime.
+- **Showstopper:** 1,000–2,000 Airtime.
+- Do not add more rarity tiers at MVP without approval.
+
+### Comeback and monetization
+
+- **Marty's Mercy**: comeback mechanic every few rounds; revived count scales with server size. Exact trigger math/eligibility details should remain configurable and require approval if not already specified in the master plan.
+- Paid revive ships in **Update 1**, not MVP: developer product, **250 Robux**, once per round, blocked in final rounds.
+- Purchases may help but never guarantee a win.
+
+### UI / audio / game feel
+
+- TV-broadcast UI language.
+- LIVE bug visible during active rounds.
+- Current round/event and timer at the top; contestants remaining visible; Airtime gain notifications.
+- Marty subtitles bottom-center.
+- Keep mobile thumbstick/jump zones clear; mobile and PC have equal priority.
+- Shop/inventory are lobby-only.
+- Short game-show sting entering events.
+- Applause/laugh-track reactions used sparingly.
+- Marty uses voice + subtitles.
+- Distinct elimination sounds.
+- Music becomes subtly more unstable/off-key as contestant count falls.
+- No constant loud crowd bed.
+- Separate player volume controls for music, host voice, and SFX.
+
+### Brand
+
+- Working visual identity remains **Dead Air**.
+- Public subtitle/name may become more distinctive pending Roblox-name/trademark clearance (examples discussed include `Dead Air: The Game Show` / `Dead Air: Live!`). Do not rename the project without Ian's approval.
+
+## MVP scope
+
+MVP includes:
+- round manager and win condition
+- all 6 approved events
+- spectating + Marty's Mercy
+- host announcements
+- Airtime, XP, levels, saves
+- small cosmetics shop/inventory
+- mobile-safe HUD and core feedback
+
+Not in MVP unless Ian approves:
+- paid revive
+- trading
+- crates/gacha
+- second/premium currency
+- battle pass
+- multiple maps
+- leaderboards
+- combat, vehicles, building, crafting
+
+## Save/data rules
+
+Must persist between sessions:
+- Airtime
+- XP / level
+- owned/equipped cosmetics
+- owned/usable power-up state as designed
+- relevant player stats
+
+Save implementation has its own approval gate. Never claim persistence works unless it has actually been implemented and tested.
+
+## Remaining decisions / ask before dependent implementation
+
+- Final public-facing subtitle/name and trademark/search clearance.
+- Exact full cosmetic catalog.
+- Exact item unlock schedule by level beyond approved categories.
+- Exact event timers/cooldowns that are not explicitly fixed above.
+- Exact Marty's Mercy trigger/eligibility formula where the master plan does not already specify it.
+- Any new event, monetization mechanic, progression track, rarity tier, power-up, currency, or major system not in the approved plan.
