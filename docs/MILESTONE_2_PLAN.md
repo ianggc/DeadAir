@@ -4,7 +4,7 @@ Last updated: 2026-09-21
 
 Status: **Approved architecture direction. Not implemented.**
 
-Read `AGENTS.md` for operating rules, `docs/MASTER_GAME_PLAN.md` for game design, and `PROJECT_STATUS.md` for current build state. This document is the implementation contract for Milestone 2 only.
+Read `AGENTS.md` for operating rules, `docs/MASTER_GAME_PLAN.md` for game design, `PROJECT_STATUS.md` for current build state, and **`docs/LORE_BIBLE.md` before writing any player-facing text** — it is authoritative for narrative canon. This document is the implementation contract for Milestone 2 only.
 
 ---
 
@@ -33,12 +33,13 @@ Read `AGENTS.md` for operating rules, `docs/MASTER_GAME_PLAN.md` for game design
 | File | Responsibility |
 | --- | --- |
 | `src/shared/Net/EventProtocol.luau` | Payload `Kind` constants, exported payload types, and a pure inbound-shape validator used by both sides so client and server cannot drift. |
+| `src/shared/Copy/EventCopy.luau` | **The single home for every player-facing string in Milestone 2** — event display name, Marty's announce line, choice labels, status and lock text, reveal and forfeit wording, elimination reasons. No player-facing text is written inline anywhere else. Reviewed as lore against `docs/LORE_BIBLE.md` §16, not as code. |
 
 ### New — server
 
 | File | Responsibility |
 | --- | --- |
-| `src/server/Services/EventNetService.luau` | Owns the two remotes, holds the single persistent `OnServerEvent` connection, performs all transport-level validation and rate limiting, dispatches to the active event scope. |
+| `src/server/Services/EventNetService.luau` | Owns the two remotes and holds exactly one `OnServerEvent` connection per inbound remote. Performs transport validation steps 1–6 and rate limiting, then dispatches to the active event scope. **Server-lifetime singleton** (see 4.1). It does **not** own the non-yield guarantee. |
 | `src/server/Events/SplitOrSteal.luau` | The event definition and instance logic. |
 
 ### New — client
@@ -54,8 +55,8 @@ Read `AGENTS.md` for operating rules, `docs/MASTER_GAME_PLAN.md` for game design
 | File | Change |
 | --- | --- |
 | `default.project.json` | Declare `ReplicatedStorage.DeadAirRemotes` containing `EventState` and `EventInput` RemoteEvents. |
-| `src/shared/Config/GameConfig.luau` | Add `Net` and `Events.SplitOrSteal` blocks. |
-| `src/server/Events/EventTypes.luau` | Extend `EventContext`; document the reveal-before-eliminate rule, the input-handler non-yield rule, and the RemoteFunction ban. |
+| `src/shared/Config/GameConfig.luau` | Add `Net` and `Events.SplitOrSteal` blocks, plus the `Debug.SplitOrSteal` accelerated test profile (see 5.2). |
+| `src/server/Events/EventTypes.luau` | Extend `EventContext`; document the reveal-before-eliminate rule, the input-handler non-yield rule, the RemoteFunction ban, and the test-profile flag. |
 | `src/server/Services/PlayerStateService.luau` | Participant↔`Player` mapping and `GetInMatchIds()`. |
 | `src/server/RoundManager.luau` | Build the per-event net scope and seeded `Random` into the context; release the scope in `_cleanup`. |
 | `src/server/init.server.luau` | Construct `EventNetService`, register `SplitOrSteal`. |
@@ -141,9 +142,18 @@ Applied in order. Every failure is silent: drop the message, never error, never 
 4. **Instance token.** `payload.InstanceId` must equal the active scope's id. This is what rejects replays from a previous round.
 5. **Identity.** The participant id is derived from the authenticated `player` argument via `PlayerStateService`. A client-supplied id or target is never read, because the payload has no such field.
 6. **Eligibility.** The resolved id must be one of the two selected participants, must still be `InMatch`, and must be `Alive` (or `Revived`).
-7. **Dispatch.** Handed to the event's registered handler through the existing `immediate()` helper, so a yielding or erroring handler cannot strand the event worker.
 
-Steps 1–6 live in one reviewable module. The event only ever sees `(participantId, choice)`.
+**Steps 1–6 are the whole of `EventNetService`'s responsibility.** After step 6 it calls the handler that was registered with it. The event only ever sees `(participantId, choice)`.
+
+7. **Dispatch — owned by `RoundManager`, not the net service.** `immediate()` is a file-local function in `RoundManager.luau`. It is **not** exported and must **not** be duplicated. `RoundManager._makeContext` builds `context.Net.OnInput`, and that is where the event's handler is wrapped in `immediate()` before being registered with the net service. The net service therefore calls an already-guarded function and needs no knowledge of the non-yield contract.
+
+### 4.1 `EventNetService` lifetime
+
+`EventNetService` is a **server-lifetime singleton**: one instance per server, constructed once, holding exactly one `OnServerEvent` connection per inbound remote, and injected into every `RoundManager`.
+
+This matters because `StudioTestHarness.luau` builds a fresh fixture per scenario across 26-plus scenarios. Constructing a net service per fixture would double-connect `OnServerEvent` and process every payload once per surviving connection. Construct it once at harness module scope and pass the same instance to every fixture's manager, exactly as production constructs it once in `init.server.luau`.
+
+Scope registration is per event instance and is released in `RoundManager._cleanup`; the service itself is never torn down.
 
 ---
 
@@ -159,6 +169,8 @@ TimeoutSeconds = derived in GameConfig  -- never a literal
 ```
 
 `TimeoutSeconds` is computed in `GameConfig` as `Announce + Decision + Suspense + Reveal + Buffer` = `3 + 12 + 2 + 4 + 5` = **26 seconds**. Write the sum, not the number. A harness scenario asserts the derivation.
+
+The event reads its phase timings from a profile rather than from fixed fields, so the harness can run deterministically (see 5.2). Production values are exactly the D-6 approved numbers and are not altered by this.
 
 ### Phases
 
@@ -248,6 +260,26 @@ These follow from the locked decisions but were not stated verbatim. They are li
 4. **Reveal precedes elimination.** Technical necessity described above.
 5. **Announce-phase and post-decision input is rejected.** The 12-second window in D-6 is the decision window specifically.
 
+### 5.2 Studio harness test profile
+
+**Problem.** At the approved D-6 timings a single Split or Steal round takes up to 21 seconds. Every harness fixture is seeded with `Config.Match.MinimumPlayers` = 6 contestants (`StudioTestHarness.luau`), and the event eliminates at most 2 per round, so a full match needs 3–5 rounds. Against `Config.Debug.ScenarioTimeoutSeconds` = 45 that is not survivable:
+
+| Scenario shape | Per round | Rounds | Total | Result |
+| --- | --- | --- | --- | --- |
+| Choices submitted immediately (D-5 early resolve) | ~10s | 3 | ~35s | passes, no margin |
+| Same, with one Split+Split round | ~10s | 5 | ~53s | **times out** |
+| No submission, full 12s decision window | ~22s | 2+ | ~47s | **times out** |
+| Two-match scenarios (`CompletedMatchCount` = 2) | — | — | 70–110s | **times out** |
+
+**Resolution.** Add `Config.Debug.SplitOrSteal` with accelerated Announce, Decision, Suspense, and Reveal values, mirroring the existing precedent where `RoundManager` swaps `Config.Match.CountdownSeconds` for `Config.Debug.CountdownSeconds` when `registry:IsStudioHarness()` is true. The debug `TimeoutSeconds` is derived from the debug components by the same sum.
+
+`SplitOrSteal` selects the profile from a new `EventContext.TestProfile: boolean`, set by `RoundManager.new` from `registry:IsStudioHarness()`.
+
+**This cannot leak into production.** `IsStudioHarness()` already requires both `RunService:IsStudio()` and `Config.Debug.EnableStudioHarness`, and a published server satisfies neither. A harness scenario must assert that a registry constructed without the harness flag reports `TestProfile = false` and yields the production timings.
+
+Choose debug values that keep every scenario, including two-match ones, comfortably inside `ScenarioTimeoutSeconds`, and record the measured full-suite runtime in `PROJECT_STATUS.md`. Do not change `ScenarioTimeoutSeconds` instead — a longer timeout hides slow scenarios rather than fixing them.
+
+
 ---
 
 ## 6. UI / client architecture
@@ -278,6 +310,19 @@ Exposes `Start(payload)`, `Update(payload)`, `Teardown()`.
 
 Deliberately thin: a `ScreenGui` root with `ResetOnSpawn = false`; a countdown label that recomputes `deadline - workspace:GetServerTimeNow()` on `RenderStepped` and never runs a local countdown; a horizontal button row; a status line; a subtitle line; a reveal panel. Mobile: buttons at least 44 px, anchored centre-upper so the thumbstick and jump zones stay clear per the Established UI rules. No theming pass, no animation system.
 
+### 6.1 Player-facing copy
+
+**Every string a player can read lives in `src/shared/Copy/EventCopy.luau`.** No inline player-facing text anywhere else — not in the event module, not in the client modules, not in `context.Eliminate` reason arguments. One file so the whole narrative surface can be reviewed at once.
+
+Milestone 2's copy surface: the event display name, Marty's announce line, the two choice labels, the locked/waiting status strings, the suspense line, the reveal and forfeit wording, and the elimination reasons.
+
+It is reviewed as lore, not as code, against the checklist in `docs/LORE_BIBLE.md` §16. Binding constraints:
+
+- **Marty's announce line is Stage 1 register** — "the show holds" (`LORE_BIBLE.md` §12). Polished, warm, practiced, in control. Not menacing, not knowing, not winking at the player. His nature and intent stay unresolved; a single line must not imply otherwise.
+- **Elimination is not death.** Use "eliminated". Never "killed", "died", "dead", "destroyed", "gone for good", or anything implying permanent erasure or a confirmed exit.
+- **Nothing settles a protected mystery**, including by implication. No copy asserts what Marty is, what winning does, where Studio 9 is, or what the audience is.
+- **Preserve modal language.** "May" stays "may".
+
 ### Spectating during an event
 
 Eliminated contestants are `Spectating` and remain `InMatch`, so they receive the observer view. They keep whatever camera Milestone 1 gives them. No spectator camera in Milestone 2.
@@ -288,16 +333,17 @@ Eliminated contestants are `Spectating` and remain `InMatch`, so they receive th
 
 Each change is justified by a concrete Split or Steal requirement. Nothing else is touched.
 
-### `EventContext` — four additions
+### `EventContext` — five additions
 
 | Addition | Why it is required |
 | --- | --- |
 | `Random: Random` | The event must select two contestants at random. Handing it the manager's seeded instance is the only way harness selection is reproducible. Events currently have no random source at all. |
 | `GetPlayer(id) -> Player?` | Needed to send to a participant. Returns `nil` for simulated or disconnected participants. |
 | `GetParticipantId(player) -> string?` | Needed by the net validator to resolve the authenticated sender. Never reads a client-supplied id. |
-| `Net: { SendTo, Broadcast, OnInput }` | The event has no way to reach a client today. Scoping this through the context rather than requiring a service directly lets the manager auto-stamp the instance token, no-op every call after cancellation, and release the handler in `_cleanup` — which is exactly what makes the lifecycle safe. |
+| `Net: { SendTo, Broadcast, OnInput }` | The event has no way to reach a client today. Scoping this through the context rather than requiring a service directly lets the manager auto-stamp the instance token, no-op every call after cancellation, and release the handler in `_cleanup` — which is exactly what makes the lifecycle safe. `OnInput` wraps the handler in `RoundManager`'s local `immediate()` before registering it with the net service. |
+| `TestProfile: boolean` | Lets an event choose accelerated harness timings without a second definition. Set by `RoundManager.new` from `registry:IsStudioHarness()`, which already requires both `RunService:IsStudio()` and `Config.Debug.EnableStudioHarness`. Required by 5.2; mirrors how the manager already picks `_countdownSeconds` and `_stageSeconds`. |
 
-All four are cancellation-aware. After cancellation, `SendTo` and `Broadcast` no-op and `OnInput` dispatch stops, matching the existing behaviour where `GetAliveIds` returns `{}`.
+`Random`, `GetPlayer`, `GetParticipantId`, and `Net` are cancellation-aware. After cancellation, `SendTo` and `Broadcast` no-op and `OnInput` dispatch stops, matching the existing behaviour where `GetAliveIds` returns `{}`. `TestProfile` is a constant for the lifetime of the manager.
 
 ### `PlayerStateService` — two additions
 
@@ -357,9 +403,12 @@ New scenarios:
 - `SplitOrStealCleanupIdempotent` — double `Cleanup` is safe.
 - `EventNetValidation` — malformed payloads (non-table, wrong types, oversized string, missing fields, an Instance in a field) are all dropped without erroring.
 - `EventNetRateLimit` — a burst beyond the budget is dropped, the connection survives, and a later legitimate submission still works.
-- `SplitOrStealTimeoutBudget` — asserts `TimeoutSeconds > Announce + Decision + Suspense + Reveal`.
+- `SplitOrStealTimeoutBudget` — asserts `TimeoutSeconds > Announce + Decision + Suspense + Reveal` for both the production and the debug profile.
+- `SplitOrStealProfileIsolation` — a registry constructed without the harness flag reports `TestProfile = false` and yields the production D-6 timings; the accelerated profile is unreachable outside the harness.
 
 All 26 existing Milestone 1 scenarios must continue to pass unchanged.
+
+Scenarios run on the accelerated profile from 5.2. Every scenario, including two-match ones, must finish inside `Config.Debug.ScenarioTimeoutSeconds` without raising that value, and the measured full-suite runtime is recorded in `PROJECT_STATUS.md`.
 
 ### Requires real multi-client Studio
 
@@ -397,22 +446,24 @@ Then the full harness run, then the multi-client matrix, then a harness-disabled
 
 Each step is independently reviewable and ends with the three static checks.
 
-1. **Config, protocol, project file.** `GameConfig` blocks, `EventProtocol`, `default.project.json` remotes. No behaviour yet.
+1. **Config, protocol, project file.** `GameConfig` `Net` + `Events.SplitOrSteal` + `Debug.SplitOrSteal` blocks with `TimeoutSeconds` derived from its components in both profiles; `EventProtocol`; `default.project.json` remotes. No behaviour yet.
    *Checkpoint: static checks pass; Rojo syncs and the remotes appear in Studio.*
 2. **`PlayerStateService` mapping.** `_playerById`, `GetPlayer`, `GetIdForPlayer`, `GetInMatchIds`.
    *Checkpoint: all 26 existing harness scenarios still pass unchanged.*
-3. **`EventNetService`, `EventContext` extension, `RoundManager` wiring.** The full validation ladder, scope registration, rate limiting, `_cleanup` release.
-   *Checkpoint: `EventNetValidation` and `EventNetRateLimit` pass; all 26 existing scenarios still pass.*
-4. **`SplitOrSteal` server module.** Full five-phase lifecycle, no client yet.
-   *Checkpoint: all Split or Steal harness scenarios pass; `DebugEvent` and the full Milestone 1 suite unaffected.*
-5. **Client router, `EventUi`, `SplitOrStealClient`.**
+3. **`EventNetService`, `EventContext` extension, `RoundManager` wiring.** Validation steps 1–6 in the net service; `immediate()` wrapping stays in `_makeContext`; the service is constructed once per server and once at harness module scope; `TestProfile` and `Random` on the context; scope registration, rate limiting, `_cleanup` release.
+   *Checkpoint: `EventNetValidation` and `EventNetRateLimit` pass; all 26 existing scenarios still pass; no duplicate `immediate()` exists in the tree.*
+4. **`SplitOrSteal` server module.** Full five-phase lifecycle, profile-driven timings, no client yet.
+   *Checkpoint: all Split or Steal harness scenarios pass inside `ScenarioTimeoutSeconds`, including `SplitOrStealProfileIsolation`; `DebugEvent` and the full Milestone 1 suite unaffected.*
+5. **`EventCopy` module.** Every Milestone 2 player-facing string, authored against `docs/LORE_BIBLE.md` §16 and the constraints in 6.1. Wire the server-side strings (Marty's announce line, elimination reasons, reveal and forfeit wording) into `SplitOrSteal`.
+   *Checkpoint: lore review of the whole file in one pass; no player-facing literal remains anywhere else in `src/`.*
+6. **Client router, `EventUi`, `SplitOrStealClient`,** consuming `EventCopy`.
    *Checkpoint: static checks pass; single-client Studio Play shows the UI appear and tear down.*
-6. **Register in `init.server.luau`.** First real end-to-end path.
+7. **Register in `init.server.luau`.** First real end-to-end path.
    *Checkpoint: multi-client matrix items 1, 3, 4, 10.*
-7. **Hardening pass.** Multi-client items 2, 5, 6, 7, 8, 9, 11 — privacy, disconnects, mobile, exploit smoke test, mutual-greed finale.
-8. **`PROJECT_STATUS.md`** update and session changelog per AGENTS rule 9.
+8. **Hardening pass.** Multi-client items 2, 5, 6, 7, 8, 9, 11 — privacy, disconnects, mobile, exploit smoke test, mutual-greed finale.
+9. **`PROJECT_STATUS.md`** update, measured harness suite runtime, and session changelog per AGENTS rule 9.
 
-Steps 1–4 are server-only and fully harness-verifiable. If Milestone 2 has to stop early, stopping after step 4 leaves a coherent, tested, unregistered module rather than a half-wired feature.
+Steps 1–5 are server-only and fully harness-verifiable. If Milestone 2 has to stop early, stopping after step 5 leaves a coherent, tested, unregistered module rather than a half-wired feature.
 
 ---
 
@@ -449,3 +500,4 @@ Derived behaviours that follow from these decisions are listed in section 5.1 an
 - Deadlines use `workspace:GetServerTimeNow()` absolute timestamps wherever client countdown synchronization is needed.
 - The event cleans up safely on cancellation, timeout, match abort, disconnect, and server shutdown.
 - Do not silently invent gameplay behaviour. Flag it instead.
+- `docs/LORE_BIBLE.md` is authoritative for narrative canon. Do not resolve a BLACK BOX mystery, promote Working Direction to Established Canon, or invent a date, name, organization, or historical event. Flag the conflict instead.

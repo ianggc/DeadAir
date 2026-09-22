@@ -1,6 +1,14 @@
 # Dead Air — Agent Rules (AGENTS.md)
 
-Read this file in full at the start of every session. It is the operating source of truth for how to work on this project. `CLAUDE.md` only points here. For detailed design, read `docs/MASTER_GAME_PLAN.md`. For the current build state and next milestone, read `PROJECT_STATUS.md`.
+Read this file in full at the start of every session. It is the operating source of truth for how to work on this project. `CLAUDE.md` only points here.
+
+Mandatory companion documents:
+
+- `docs/LORE_BIBLE.md` — **authoritative for all narrative canon.** Read it before writing, reviewing, or approving any player-facing text, character behaviour, or world detail. Where it conflicts with any other document on a narrative point, the lore bible wins and the other document is corrected.
+- `docs/MASTER_GAME_PLAN.md` — detailed game and systems design.
+- `PROJECT_STATUS.md` — current build state and next milestone.
+- `docs/MILESTONE_2_PLAN.md` — **mandatory for all Milestone 2 work.** The approved Split or Steal architecture, remote contract, lifecycle, test matrix, and implementation order.
+- `docs/MILESTONE_2_BUILD_SPEC.md` — **mandatory alongside the plan.** Exact config values, wire protocol, type signatures, approved player-facing copy, and test assertions. Where it and the plan disagree, the build spec wins; its §6 lists every correction and why.
 
 ## Project
 
@@ -43,6 +51,8 @@ Labels used in project docs:
 
 - Luau; one responsibility per ModuleScript; clear names; short comments explaining *why*.
 - Config values such as timers, payouts, player counts, prices, and XP values belong in shared configuration, not hard-coded throughout logic.
+- **Player-facing copy is reviewed as lore, not as code.** Every string a player can read — host lines, event names, elimination reasons, result text, UI labels, subtitles — must pass the review checklist in `docs/LORE_BIBLE.md` §16 before it ships. Keep that copy in one centralized module per milestone rather than scattered through logic, so it can be reviewed in one place.
+- **Elimination terminology.** Elimination removes a contestant from active participation in the current episode; it is not ordinary death (`docs/LORE_BIBLE.md` §11). Player-facing text uses "eliminated" and never "killed", "died", "dead", "destroyed", or wording implying permanent erasure, confirmed escape, or a settled answer to a protected mystery. Internal identifiers and log strings follow the same rule, because they leak into screenshots and bug reports.
 - StyLua and Selene are installed. Before saying code work is done, run the relevant formatting/lint checks and fix reported issues.
 - Current checks: `stylua --check src`, `selene src`, and the Luau type analysis below. Retain `--!strict`.
 - Tools are pinned in `rokit.toml`. Run `rokit install`; on first setup, if Rokit requires trust for the analyzer, run `rokit add JohnnyMorganz/luau-lsp@1.70.0 --force`.
@@ -67,6 +77,8 @@ The standalone analyzer may warn that file-watcher registration is unavailable; 
 - Server owns event outcomes and elimination decisions.
 - Timer deadlines are absolute timestamps from `workspace:GetServerTimeNow()`. Future clients subtract that same server clock; actual event completion remains server-controlled.
 - Event client traffic uses RemoteEvents only. **Never use a RemoteFunction for event flow**: `InvokeClient` yields, can hang indefinitely, and errors when the client leaves, which breaks the non-yield and cancellation contracts. All inbound client payloads are shape-checked, rate-limited, matched against the active event instance token, and resolved to a participant from the authenticated `Player` argument — never from a client-supplied id.
+- The event network service is a **server-lifetime singleton**: one instance per server, constructed once, holding exactly one `OnServerEvent` connection per inbound remote, and injected into every round manager. Never construct one per match, per event, or per test fixture.
+- **Ownership of the non-yield guarantee stays with `RoundManager`.** The network service performs transport validation only (shape, rate limit, active scope, instance token, identity resolution, eligibility). `RoundManager._makeContext` wraps every event input handler in its local `immediate()` before registering it, so a yielding or erroring handler cannot strand the event worker. Do not duplicate or export `immediate()`.
 - Events must publish their result to clients **before** applying eliminations, because the round manager cancels the active event as soon as one or fewer contestants remain.
 - Milestone 1 (foundation) is complete, validated, and committed: shared types/config, match/player state, round lifecycle, event registry/interface, and an internal dummy/test event.
 - Milestone 2 is the Split or Steal vertical slice only — event transport, the minimum `EventContext` extension, the event module, and a minimal client view. Architecture is approved in `docs/MILESTONE_2_PLAN.md`. Do not start the other five events, economy, progression, persistence, or polish inside Milestone 2.
@@ -83,7 +95,8 @@ The standalone analyzer may warn that file-watcher registration is unavailable; 
 
 ### Host
 
-- **Marty Sterling**: smooth, laid-back veteran TV host who appears composed but is secretly unhinged; the mask slips at the worst moments.
+- **Marty Sterling**: smooth, laid-back veteran TV host, composed and practiced while the show holds together. His performance strains and recedes as the broadcast deteriorates, and what shows through is increasingly unsettling.
+- **His nature, agency, and responsibility are deliberately unresolved.** Do not write or approve material that classifies him as human, ghost, copy, or entity, that establishes him as evil, or that settles whether he caused, enabled, resisted, or merely survived the original incident. See `docs/LORE_BIBLE.md` §7 and §14.
 - Recorded voice lines plus subtitles.
 - Appears on studio LED screens during rounds and physically walks on stage for the finale.
 - Original character. Borrow only broad personality energy from references; never copy another character's visual design.

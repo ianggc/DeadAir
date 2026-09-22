@@ -8,6 +8,12 @@ Last updated: 2026-09-21
 - **Proposed** — suggestion only; not approved.
 - **Undecided** — stop and ask before building the dependent system.
 
+## Narrative authority
+
+`docs/LORE_BIBLE.md` is authoritative for all narrative canon: the Signal, Studio 9's identity and nature, Marty, contestants, the audience, elimination and reset fiction, deterioration, and the protected BLACK BOX mysteries. It uses its own labels — **Established Canon**, **Working Direction**, **BLACK BOX**, and **TBD** — which are separate from the design labels above.
+
+Where this document and the lore bible conflict on a narrative point, the lore bible wins and this document is corrected. This document remains authoritative for gameplay systems, economy, scope, and implementation order.
+
 ---
 
 # 00. Introduction
@@ -16,7 +22,7 @@ Last updated: 2026-09-21
 
 **Public subtitle/name — Undecided:** keep `Dead Air` as the working visual identity. A more distinctive public-facing subtitle may be used after Roblox-name/trademark clearance.
 
-**Description — Established:** Dead Air is a twisted TV game show where 16–24 contestants compete live on air. A charming-but-evil human host throws randomly chosen events at them each round: social betrayals, luck gambles, and reflex tests. Losers are eliminated in cartoony, over-the-top ways. Eliminated players spectate and may fight their way back through comeback mechanics. The last contestant standing wins the episode, earning Airtime and XP that feed cosmetics, power-ups, and levels.
+**Description — Established:** Dead Air is a twisted TV game show where 16–24 contestants compete live on air. A charming, unnervingly composed host throws randomly chosen events at them each round: social betrayals, luck gambles, and reflex tests. Losers are eliminated in cartoony, over-the-top ways. Eliminated players spectate and may fight their way back through comeback mechanics. The last contestant standing wins the episode, earning Airtime and XP that feed cosmetics, power-ups, and levels.
 
 **Game type — Established:** Round-based elimination / party survival (Lobby + Matches).
 
@@ -91,12 +97,14 @@ Underlying unease:
 
 ## Host — Established
 
-**Marty Sterling** — veteran human TV host. Smooth, relaxed, and seemingly bored by everything until the facade cracks. Secretly unhinged; the mask slips at the worst moments.
+**Marty Sterling** — veteran TV host. Smooth, relaxed, and seemingly bored by everything while the show holds together. As the broadcast deteriorates his practiced performance strains, abbreviates, and recedes, and what shows through is increasingly unsettling.
 
 - Recorded voice lines + subtitles.
 - Appears on large studio screens during rounds.
 - Walks on stage physically for the finale.
 - Original visual design; do not copy existing characters.
+
+**Protected ambiguity — see `docs/LORE_BIBLE.md` §7 and §14.** Marty's nature, agency, and responsibility are deliberately unresolved. Do not classify him as human, ghost, copy, or entity; do not establish him as evil; do not settle whether he caused, enabled, resisted, or merely survived the original incident. His observable behaviour may become steadily more unrestrained as the presentation fails, but the cause of that change stays unexplained. His established traits are abnormal persistence, uncertain agency, and a deep fear of the broadcast truly ending.
 
 ---
 
@@ -130,6 +138,8 @@ See `AGENTS.md` for the operational rules.
 **World structure — Established direction:** one main studio stage that reconfigures for each event rather than six separate full maps.
 
 **Starting area — Established:** simple backstage waiting/holding room.
+
+**Narrative identity of the studio:** the setting is **Studio 9**, and `docs/LORE_BIBLE.md` §5 is authoritative for what Studio 9 is, what it must not be labelled, and how its presentation deteriorates. This document continues to own the *implementation* scope above — one reconfiguring stage plus a backstage holding room. Adopting the lore bible's narrative identity does not expand the Milestone 3 environment scope, does not approve an audience implementation, and does not authorize deterioration systems; those remain unscheduled and require separate approval.
 
 ## Launch events — Established
 

@@ -2,13 +2,21 @@
 
 Last updated: 2026-09-21
 
-This file is the fast session-context document. Read `AGENTS.md` for operating rules and `docs/MASTER_GAME_PLAN.md` for detailed design.
+This file is the fast session-context document.
+
+- `AGENTS.md` — operating rules. Read first, in full, every session.
+- `docs/LORE_BIBLE.md` — **authoritative for all narrative canon.** Read before writing or reviewing any player-facing text.
+- `docs/MASTER_GAME_PLAN.md` — detailed game and systems design.
+- `docs/MILESTONE_2_PLAN.md` — **mandatory for Milestone 2 work.** Architecture.
+- `docs/MILESTONE_2_BUILD_SPEC.md` — **mandatory for Milestone 2 work.** Exact values, types, copy, and test assertions. Wins over the plan where they differ.
 
 ## Current phase
 
-**Milestone 1 committed (`34c661f`). Milestone 2 architecture approved; implementation not started.**
+**Milestone 1 committed (`34c661f`). Lore bible and Milestone 2 plan committed (`61b429b`). Pre-Milestone-2 documentation reconciliation done; implementation not started.**
 
-The server match foundation and internal Studio harness are implemented and committed. Milestone 2 is the Split or Steal vertical slice: a validated client/server event transport, the minimum `EventContext` extension, the `SplitOrSteal` server module, and a minimal client event view. The approved architecture is `docs/MILESTONE_2_PLAN.md`. No Milestone 2 code has been written. The other five launch events and all later systems remain unimplemented.
+The server match foundation and internal Studio harness are implemented and committed. Milestone 2 is the Split or Steal vertical slice: a validated client/server event transport, the minimum `EventContext` extension, the `SplitOrSteal` server module, a centralized copy module, and a minimal client event view. The approved architecture is `docs/MILESTONE_2_PLAN.md`. No Milestone 2 code has been written. The other five launch events and all later systems remain unimplemented.
+
+`docs/LORE_BIBLE.md` is authoritative for narrative canon and now governs where it conflicts with other documents.
 
 ## Tooling status
 
@@ -153,6 +161,20 @@ Known limitations:
 - Starter client/Hello scripts and `default.project.json` are unchanged. No client remotes, UI, real events, economy, progression, persistence, purchases, or comeback systems were added.
 - No commit or push was performed.
 
+## Narrative canon reconciliation (2026-09-21)
+
+`docs/LORE_BIBLE.md` is **authoritative for narrative canon**. Where any other document conflicted with it on a narrative point, the other document was corrected.
+
+**Marty Sterling — B1 resolved as Option A.** His nature, agency, and responsibility are deliberately unresolved. He is no longer described as human, evil, culpable, or secretly unhinged. Established: a composed, practiced host while the show holds together, whose performance strains and recedes as the broadcast deteriorates, with abnormal persistence and a deep fear of the broadcast ending. The cause of that change stays unexplained. See `docs/LORE_BIBLE.md` §7 and §14.
+
+Also established by this pass:
+
+- Player-facing copy is reviewed as lore against `docs/LORE_BIBLE.md` §16, and lives in one centralized module per milestone.
+- Elimination is never described as death. Use "eliminated"; never "killed", "died", "dead", "destroyed", or wording implying permanent erasure or confirmed escape. Applies to log strings too.
+- The studio's narrative identity is **Studio 9**, per `docs/LORE_BIBLE.md` §5. This does not expand Milestone 3 environment scope, approve an audience implementation, or authorize deterioration systems.
+
+Still deliberately unresolved and not to be filled in: everything in the lore bible's §14 BLACK BOX register, plus its TBD items (original-era dates, location, show title, network, ownership, staff, original-contestant names and biographies, and memory persistence).
+
 ## Second implementation milestone — approved, not implemented
 
 **Split or Steal vertical slice only.** Full architecture, remote contract, lifecycle, test matrix, and implementation order: `docs/MILESTONE_2_PLAN.md`.
@@ -171,7 +193,9 @@ Approved Split or Steal decisions (Established 2026-09-21):
 - Non-selected in-match contestants get the live simplified observer view.
 - Text-only Marty subtitle during Announce; no voice/audio system yet.
 
-Planned files: `src/shared/Net/EventProtocol.luau`, `src/server/Services/EventNetService.luau`, `src/server/Events/SplitOrSteal.luau`, `src/client/Events/EventClientRouter.luau`, `src/client/Events/SplitOrStealClient.luau`, `src/client/Ui/EventUi.luau`; plus modifications to `default.project.json`, `GameConfig`, `EventTypes`, `PlayerStateService`, `RoundManager`, `init.server.luau`, `init.client.luau`, and the Studio harness.
+Planned files: `src/shared/Net/EventProtocol.luau`, `src/shared/Copy/EventCopy.luau`, `src/server/Services/EventNetService.luau`, `src/server/Events/SplitOrSteal.luau`, `src/client/Events/EventClientRouter.luau`, `src/client/Events/SplitOrStealClient.luau`, `src/client/Ui/EventUi.luau`; plus modifications to `default.project.json`, `GameConfig`, `EventTypes`, `PlayerStateService`, `RoundManager`, `init.server.luau`, `init.client.luau`, and the Studio harness.
+
+Architectural rules settled before implementation: `EventNetService` is a server-lifetime singleton performing transport validation only; `RoundManager` keeps sole ownership of the `immediate()` non-yield wrapper; `EventContext.TestProfile` selects an accelerated `Debug.SplitOrSteal` timing profile so the harness stays inside `ScenarioTimeoutSeconds` without changing the approved D-6 production timings.
 
 Out of Milestone 2 scope: the other five events, Airtime, XP, levels, persistence, cosmetics, shop, inventory, power-ups, Marty's Mercy, paid revive, monetization, final polish, multiple maps, lobby overhaul, Marty voice, match HUD, spectator camera.
 
@@ -187,8 +211,10 @@ Out of Milestone 2 scope: the other five events, Airtime, XP, levels, persistenc
 
 ## Next recommended action
 
-Milestone 1 is committed as `34c661f`. The Milestone 2 architecture in `docs/MILESTONE_2_PLAN.md` is approved and the documentation changes recording it are uncommitted.
+Milestone 1 is committed as `34c661f`; the lore bible and Milestone 2 plan as `61b429b`. The pre-Milestone-2 documentation reconciliation is complete and uncommitted.
 
-1. Commit the documentation batch in GitHub Desktop, for example `Add approved Milestone 2 architecture plan`.
+1. Commit the documentation batch in GitHub Desktop, for example `Reconcile narrative canon and finalize Milestone 2 plan`.
 2. Hand Codex step 1 of the implementation order in `docs/MILESTONE_2_PLAN.md` section 11. Work one step at a time; each step ends with `stylua --check src`, `selene src`, and the pinned Luau analysis before the next begins.
 3. Section 5.1 of the plan lists behaviours derived from the approved decisions rather than stated verbatim. Skim it once before implementation starts — any of them can still be vetoed.
+4. `docs/MILESTONE_2_BUILD_SPEC.md` now fixes every value Codex would otherwise have to invent — config numbers including the accelerated harness timings, the wire protocol, all changed type signatures, the approved copy, and 25 test specifications. Hand it to Codex together with the plan.
+5. Build spec §6 lists four corrections it makes to the plan, found by tracing it against the Milestone 1 source. §6.3 is a behaviour note that needs your eye: with only one event registered, a lobby that splits every round never reaches a winner. It resolves itself once more events exist; anything else would be new gameplay and needs approval.
