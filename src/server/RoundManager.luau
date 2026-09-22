@@ -4,16 +4,21 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local Config = require(ReplicatedStorage.Shared.Config.GameConfig)
 local Types = require(ReplicatedStorage.Shared.Types.GameTypes)
+local EventProtocol = require(ReplicatedStorage.Shared.Net.EventProtocol)
 local PlayerStateService = require(script.Parent.Services.PlayerStateService)
 local MatchStateService = require(script.Parent.Services.MatchStateService)
 local EventRegistry = require(script.Parent.Events.EventRegistry)
 local EventTypes = require(script.Parent.Events.EventTypes)
+local EventNetService = require(script.Parent.Services.EventNetService)
 local State = Config.MatchState
 
 local RoundManager = {}
 RoundManager.__index = RoundManager
 
 type EventToken = {
+	InstanceId: string,
+	Scope: EventNetService.Scope?,
+	ScopeActive: boolean,
 	Event: EventTypes.Event,
 	Context: EventTypes.EventContext?,
 	Worker: thread?,
@@ -26,6 +31,9 @@ export type Manager = typeof(setmetatable(
 		_players: PlayerStateService.Service,
 		_match: MatchStateService.Service,
 		_registry: EventRegistry.Registry,
+		_net: EventNetService.Service,
+		_nextInstanceId: number,
+		_testProfile: boolean,
 		_onTransition: ((Types.MatchSnapshot) -> ())?,
 		_random: Random,
 		_countdownSeconds: number,
@@ -48,7 +56,7 @@ export type Manager = typeof(setmetatable(
 	RoundManager
 ))
 
--- Factories, elimination notifications, and cleanup cannot strand the match by yielding.
+-- Factories, input callbacks, elimination notifications, and cleanup must not yield.
 local function immediate(callback: () -> any): any
 	local thread = coroutine.create(callback)
 	local ok, result = coroutine.resume(thread)
@@ -57,7 +65,7 @@ local function immediate(callback: () -> any): any
 	end
 	if coroutine.status(thread) ~= "dead" then
 		task.cancel(thread)
-		error("Event factory, Eliminate, and Cleanup must not yield", 0)
+		error("Event factory, input callbacks, Eliminate, and Cleanup must not yield", 0)
 	end
 	return result
 end
@@ -66,6 +74,7 @@ function RoundManager.new(
 	players: PlayerStateService.Service,
 	match: MatchStateService.Service,
 	registry: EventRegistry.Registry,
+	net: EventNetService.Service,
 	onTransition: ((Types.MatchSnapshot) -> ())?
 ): Manager
 	assert(RunService:IsServer(), "RoundManager is server-only")
@@ -75,6 +84,9 @@ function RoundManager.new(
 		_players = players,
 		_match = match,
 		_registry = registry,
+		_net = net,
+		_nextInstanceId = 0,
+		_testProfile = testing,
 		_onTransition = onTransition,
 		_random = if testing then Random.new(Config.Debug.RandomSeed) else Random.new(),
 		_countdownSeconds = if testing then Config.Debug.CountdownSeconds else Config.Match.CountdownSeconds,
@@ -154,9 +166,91 @@ function RoundManager._makeContext(self: Manager, token: EventToken): EventTypes
 	local function cancelled(): boolean
 		return token.Cancelled or not self._running or self._active ~= token
 	end
+	local registered = false
+	local eventEligibility: ((string) -> boolean)? = nil
+	local scope: EventNetService.Scope = {
+		InstanceId = token.InstanceId,
+		IsCancelled = cancelled,
+		IsActive = function()
+			return token.ScopeActive
+		end,
+		ResolveParticipant = function(player)
+			return self._players:GetIdForPlayer(player)
+		end,
+		IsEligible = function(id)
+			local predicate = eventEligibility
+			local record = self._players:GetSnapshot()[id]
+			if
+				not predicate
+				or not record
+				or not record.InMatch
+				or (record.State ~= Config.PlayerState.Alive and record.State ~= Config.PlayerState.Revived)
+			then
+				return false
+			end
+			local ok, eligible = pcall(immediate, function()
+				return predicate(id)
+			end)
+			return ok and eligible == true and not cancelled()
+		end,
+		-- A scope exists before Start, but cannot accept input before OnInput binds it.
+		Handler = function() end,
+	}
+	token.Scope = scope
+	local function stamp(payload: any): any
+		local message = table.clone(payload)
+		message.EventId = snapshot.EventId
+		message.InstanceId = token.InstanceId
+		message.MatchId = snapshot.MatchId
+		message.Round = snapshot.Round
+		return message
+	end
 	local context: EventTypes.EventContext = {
 		MatchId = snapshot.MatchId,
 		Round = snapshot.Round,
+		Random = self._random,
+		TestProfile = self._testProfile,
+		GetPlayer = function(id)
+			return if cancelled() then nil else self._players:GetPlayer(id)
+		end,
+		GetParticipantId = function(player)
+			return if cancelled() then nil else self._players:GetIdForPlayer(player)
+		end,
+		Net = table.freeze({
+			SendTo = function(id: string, payload: any)
+				if not scope.IsActive() then
+					return
+				end
+				local player = self._players:GetPlayer(id)
+				if player then
+					self._net:SendTo(player, stamp(payload))
+				end
+			end,
+			Broadcast = function(payload: any)
+				if not scope.IsActive() then
+					return
+				end
+				local audience: { Player } = {}
+				for _, id in self._players:GetInMatchIds() do
+					local player = self._players:GetPlayer(id)
+					if player then
+						table.insert(audience, player)
+					end
+				end
+				self._net:Broadcast(audience, stamp(payload))
+			end,
+			OnInput = function(handler: (string, EventProtocol.InputPayload) -> (), isEligible: (string) -> boolean)
+				assert(not registered and not cancelled() and scope.IsActive(), "Invalid event input registration")
+				registered = true
+				eventEligibility = isEligible
+				scope.Handler = function(id, payload)
+					pcall(immediate, function()
+						handler(id, payload)
+						return nil
+					end)
+				end
+			end,
+		}),
 		GetAliveIds = function()
 			return if cancelled() then {} else self._players:GetAliveIds()
 		end,
@@ -222,6 +316,8 @@ function RoundManager._cleanup(self: Manager): string?
 		token.Event:Cleanup(context)
 		return nil
 	end)
+	self._net:ReleaseScope(token.InstanceId)
+	token.ScopeActive = false
 	return if ok then cancellationError else tostring(err)
 end
 
@@ -249,10 +345,25 @@ function RoundManager._runEvent(self: Manager)
 	for _, method in { "Start", "Run", "Eliminate", "Cleanup" } do
 		assert(type(event[method]) == "function", "Event missing method: " .. method)
 	end
-	local token: EventToken = { Event = event, Cancelled = false }
+	self._nextInstanceId += 1
+	local token: EventToken = {
+		Event = event,
+		Cancelled = false,
+		ScopeActive = false,
+		InstanceId = string.format(
+			"%d:%d:%d:%d",
+			self._match:GetSnapshot().MatchId,
+			round,
+			self._nextInstanceId,
+			self._random:NextInteger(100000, 999999)
+		),
+	}
 	self._active = token
 	local context = self:_makeContext(token)
 	token.Context = context
+	assert(token.Scope, "Missing event network scope")
+	self._net:RegisterScope(token.Scope)
+	token.ScopeActive = true
 	self._previousEventId = definition.Id
 	local done = false
 	local deadline = if definition.TimeoutSeconds then workspace:GetServerTimeNow() + definition.TimeoutSeconds else nil

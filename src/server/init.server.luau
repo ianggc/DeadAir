@@ -11,13 +11,15 @@ if RunService:IsStudio() and Config.Debug.EnableStudioHarness then
 else
 	local PlayerStateService = require(script.Services.PlayerStateService)
 	local MatchStateService = require(script.Services.MatchStateService)
+	local EventNetService = require(script.Services.EventNetService)
 	local EventRegistry = require(script.Events.EventRegistry)
 	local RoundManager = require(script.RoundManager)
 	local playerState = PlayerStateService.new()
 	local matchState = MatchStateService.new()
 	-- Real events are deliberately absent from Milestone 1.
 	local registry = EventRegistry.new()
-	local manager = RoundManager.new(playerState, matchState, registry)
+	local net = EventNetService.new()
+	local manager = RoundManager.new(playerState, matchState, registry, net)
 
 	Players.PlayerAdded:Connect(function(player)
 		playerState:AddPlayer(player)

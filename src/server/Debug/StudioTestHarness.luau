@@ -11,8 +11,13 @@ local EventRegistry = require(Server.Events.EventRegistry)
 local DebugEvent = require(Server.Events.DebugEvent)
 local RoundManager = require(Server.RoundManager)
 local EventTypes = require(Server.Events.EventTypes)
+local EventNetService = require(Server.Services.EventNetService)
+local EventProtocol = require(ReplicatedStorage.Shared.Net.EventProtocol)
 local Types = require(ReplicatedStorage.Shared.Types.GameTypes)
 local State = Config.MatchState
+
+-- One transport for every fixture; no per-match or per-event connections.
+local net = EventNetService.new()
 
 type Fixture = {
 	Players: PlayerStateService.Service,
@@ -142,7 +147,7 @@ local function definition(value: Fixture, behavior: Behavior): EventTypes.Defini
 end
 
 local function start(value: Fixture, onTransition: ((Types.MatchSnapshot) -> ())?, matchCount: number?)
-	value.Manager = RoundManager.new(value.Players, value.Match, value.Registry, function(snapshot)
+	value.Manager = RoundManager.new(value.Players, value.Match, value.Registry, net, function(snapshot)
 		if onTransition then
 			onTransition(snapshot)
 		end
@@ -191,6 +196,425 @@ local function eliminateSimulated(value: Fixture, context: EventTypes.EventConte
 end
 
 local scenarios: { [string]: () -> () } = {}
+
+local function inputFor(instanceId: string): EventProtocol.InputPayload
+	return { InstanceId = instanceId, Action = "Choose", Choice = "Split" }
+end
+
+-- Exercise the exact receive path used by OnServerEvent, without a second connection.
+local function withNetScope(callback: (Fixture, Player, EventNetService.Scope) -> ())
+	local value = fixture()
+	local player = Players:GetPlayers()[1]
+	value.Players:BeginMatch(value.Players:GetWaitingIds())
+	local scope: EventNetService.Scope = {
+		InstanceId = "harness:transport",
+		IsCancelled = function()
+			return false
+		end,
+		IsActive = function()
+			return true
+		end,
+		ResolveParticipant = function(sender)
+			return value.Players:GetIdForPlayer(sender)
+		end,
+		IsEligible = function(id)
+			return id == value.RealId
+		end,
+		Handler = function() end,
+	}
+	net:RegisterScope(scope)
+	local ok, err = xpcall(function()
+		callback(value, player, scope)
+	end, debug.traceback)
+	net:ReleaseScope(scope.InstanceId)
+	assert(ok, tostring(err))
+end
+
+type SentState = { Player: Player, Payload: any }
+local function withCapturedState(callback: ({ SentState }) -> ())
+	local sent: { SentState } = {}
+	local remote = net._eventState
+	-- Replace only the final engine send; all scope/audience/stamping guards still run.
+	rawset(net :: any, "_eventState", {
+		FireClient = function(_, player: Player, payload: any)
+			table.insert(sent, { Player = player, Payload = payload })
+		end,
+	})
+	local ok, err = xpcall(function()
+		callback(sent)
+	end, debug.traceback)
+	net._eventState = remote
+	assert(ok, tostring(err))
+end
+
+function scenarios.EventNetValidation()
+	withNetScope(function(value, player, scope)
+		local received: { EventProtocol.InputPayload } = {}
+		scope.Handler = function(id, payload)
+			assert(id == value.RealId, "Client extras changed authenticated identity")
+			table.insert(received, payload)
+		end
+		local function reject(payload: unknown)
+			assert(EventProtocol.ValidateInput(payload) == nil, "Malformed known fields accepted")
+			net:_receive(player, payload)
+			assert(#received == 0, "Malformed input reached handler")
+		end
+		reject(nil)
+		for _, payload in { "garbage", 17, {}, { InstanceId = scope.InstanceId, Action = "Choose" } } :: { unknown } do
+			reject(payload)
+		end
+		for _, choice in { "split", 1, player } :: { unknown } do
+			reject({ InstanceId = scope.InstanceId, Action = "Choose", Choice = choice })
+		end
+		for _, id in { "", string.rep("x", Config.Net.MaxInstanceIdLength + 1), player } :: { unknown } do
+			reject({ InstanceId = id, Action = "Choose", Choice = "Split" })
+		end
+		reject({ InstanceId = scope.InstanceId, Action = "Other", Choice = "Split" })
+		assert(net._buckets[player] == nil, "Malformed input consumed rate-limit state")
+		for _, extra in
+			{ { Target = "test:01", UserId = 123 }, { Outcome = "Win" }, { Evil = player } } :: { { [string]: unknown } }
+		do
+			local payload: any = inputFor(scope.InstanceId)
+			for key, field in extra do
+				payload[key] = field
+			end
+			net:_receive(player, payload)
+			local sanitized = received[#received]
+			assert(sanitized and sanitized ~= payload, "Input was not copied")
+			local fields = 0
+			for key in sanitized do
+				assert(key == "InstanceId" or key == "Action" or key == "Choice", "Unknown field reached handler")
+				fields += 1
+			end
+			assert(fields == 3 and sanitized.Choice == "Split", "Sanitized input lost known fields")
+		end
+		net:_receive(player, inputFor(scope.InstanceId))
+		assert(#received == 4, "Ordinary input failed after malformed and extra-field submissions")
+	end)
+end
+
+function scenarios.EventNetRateLimit()
+	withNetScope(function(_, player, scope)
+		local count = 0
+		scope.Handler = function()
+			count += 1
+		end
+		for _ = 1, Config.Net.InputBurst * 3 do
+			net:_receive(player, inputFor(scope.InstanceId))
+		end
+		assert(count == Config.Net.InputBurst, "Burst limit did not drop excess")
+		task.wait(1 / Config.Net.MaxInputsPerSecond + Config.Match.ActivePollSeconds)
+		net:_receive(player, inputFor(scope.InstanceId))
+		assert(count == Config.Net.InputBurst + 1, "Bucket did not refill")
+		assert(net._inputConnection and net._inputConnection.Connected, "Input connection did not survive spam")
+		net:ReleaseScope("stale")
+		assert(net._scope == scope and net._buckets[player] ~= nil, "Stale release changed active scope")
+		net:ReleaseScope(scope.InstanceId)
+		assert(next(net._buckets) == nil, "Scope release retained rate limits")
+		net:RegisterScope(scope)
+		net:_receive(player, inputFor(scope.InstanceId))
+		assert(count == Config.Net.InputBurst + 2, "New scope inherited an exhausted bucket")
+	end)
+end
+
+function scenarios.EventNetValidationOrder()
+	for _, gate in { "Cancelled", "Stale", "Identity", "Eligibility", "Valid" } do
+		withNetScope(function(value, player, scope)
+			local visited = {}
+			scope.IsCancelled = function()
+				table.insert(visited, "scope")
+				return gate == "Cancelled"
+			end
+			scope.ResolveParticipant = function(sender)
+				table.insert(visited, "identity")
+				return if gate == "Identity" then nil else value.Players:GetIdForPlayer(sender)
+			end
+			scope.IsEligible = function()
+				table.insert(visited, "eligibility")
+				return gate ~= "Eligibility"
+			end
+			scope.Handler = function()
+				table.insert(visited, "dispatch")
+			end
+			-- Inbound must not consult the outbound predicate.
+			scope.IsActive = function()
+				error("Inbound consulted IsActive")
+			end
+			net:_receive(player, inputFor(if gate == "Stale" then "old" else scope.InstanceId))
+			local expected = if gate == "Cancelled" or gate == "Stale"
+				then "scope"
+				elseif gate == "Identity" then "scope,identity"
+				elseif gate == "Eligibility" then "scope,identity,eligibility"
+				else "scope,identity,eligibility,dispatch"
+			assert(table.concat(visited, ",") == expected, "Validation ladder order changed: " .. gate)
+			assert(net._buckets[player] ~= nil, "Scope checks ran before rate accounting")
+			net:ReleaseScope(scope.InstanceId)
+			table.clear(visited)
+			net:_receive(player, inputFor(scope.InstanceId))
+			assert(#visited == 0, "Input reached a released scope")
+		end)
+	end
+end
+
+function scenarios.EventNetInputHandlers()
+	local value = fixture()
+	local player = Players:GetPlayers()[1]
+	local handled, continued = 0, false
+	local mode = "Error"
+	value.Registry:Register(definition(value, {
+		Start = function(context)
+			context.Net.OnInput(function()
+				if mode == "Error" then
+					error("EXPECTED input failure")
+				end
+				if mode == "Yield" then
+					task.wait()
+					continued = true
+				end
+				handled += 1
+			end, function(id)
+				return id == value.RealId
+			end)
+			assert(not pcall(context.Net.OnInput, function() end, function()
+				return true
+			end), "Duplicate input registration accepted")
+		end,
+		Run = function(context)
+			local scope = net._scope
+			assert(scope, "Missing input scope")
+			for _, nextMode in { "Error", "Yield", "Valid" } do
+				mode = nextMode
+				net:_receive(player, inputFor(scope.InstanceId))
+			end
+			context.Wait(Config.Match.ActivePollSeconds)
+			assert(handled == 1 and not continued, "Input error/yield escaped guard or broke later input")
+			eliminateSimulated(value, context)
+		end,
+	}))
+	start(value)
+	finished(value, "Winner")
+end
+
+function scenarios.EventNetEligibility()
+	local value = fixture()
+	local player = Players:GetPlayers()[1]
+	local handled, continued = 0, false
+	local mode = "Unselected"
+	value.Registry:Register(definition(value, {
+		Start = function(context)
+			local scope = net._scope
+			assert(scope, "Missing scope before Start")
+			net:_receive(player, inputFor(scope.InstanceId))
+			assert(not scope.IsEligible(value.RealId), "Input eligible before OnInput")
+			context.Net.OnInput(function()
+				handled += 1
+			end, function(id)
+				if mode == "Error" then
+					error("EXPECTED eligibility failure")
+				end
+				if mode == "Yield" then
+					task.wait()
+					continued = true
+				end
+				return mode == "Valid" and id == value.RealId
+			end)
+		end,
+		Run = function(context)
+			local scope = net._scope
+			assert(scope, "Missing eligibility scope")
+			for _, nextMode in { "Unselected", "Error", "Yield", "Valid" } do
+				mode = nextMode
+				net:_receive(player, inputFor(scope.InstanceId))
+			end
+			context.Wait(Config.Match.ActivePollSeconds)
+			assert(handled == 1 and not continued, "Eligibility failed open or yielded")
+			value.Players:AddSimulatedParticipant("test:late")
+			assert(not scope.IsEligible("test:late"), "Waiting participant eligible")
+			assert(value.Players:Eliminate(value.RealId, "Harness eligibility"))
+			assert(not scope.IsEligible(value.RealId), "Eliminated participant eligible")
+			assert(value.Players:SetSpectating(value.RealId))
+			assert(not scope.IsEligible(value.RealId), "Spectating participant eligible")
+			value.Players:RemovePlayer(player)
+			assert(
+				scope.ResolveParticipant(player) == nil and not scope.IsEligible(value.RealId),
+				"Removed player eligible"
+			)
+			manager(value):Stop("Eligibility verified")
+		end,
+	}))
+	start(value)
+	finished(value, "Aborted")
+end
+
+function scenarios.EventNetCleanupLifecycle()
+	withCapturedState(function(sent)
+		local value = fixture()
+		local player = Players:GetPlayers()[1]
+		local handled = 0
+		local capturedScope: EventNetService.Scope? = nil
+		local worker: thread? = nil
+		value.Registry:Register(definition(value, {
+			Start = function(context)
+				capturedScope = net._scope
+				context.Net.OnInput(function()
+					handled += 1
+				end, function()
+					return true
+				end)
+			end,
+			Run = function(_context)
+				worker = coroutine.running()
+				manager(value):Stop("EXPECTED network cancellation")
+				task.wait(Config.Debug.EventTimeoutSeconds)
+			end,
+			Cleanup = function(context)
+				local scope = capturedScope
+				assert(scope and scope.IsCancelled() and scope.IsActive(), "Cleanup scope predicates collapsed")
+				assert(worker and coroutine.status(worker) == "dead", "Cleanup ran before worker cancellation")
+				net:_receive(player, inputFor(scope.InstanceId))
+				assert(handled == 0, "Cancelled input dispatched")
+				context.Net.Broadcast({ Kind = EventProtocol.Kind.Ended })
+				assert(#sent == 1 and sent[1].Payload.Kind == EventProtocol.Kind.Ended, "Cleanup could not send Ended")
+			end,
+		}))
+		start(value)
+		finished(value, "Aborted")
+		assert(value.CleanupCount == 1 and value.EliminationCount == 0, "Cancellation changed event outcomes")
+		local context, scope = value.Context, capturedScope
+		assert(context and scope and not scope.IsActive() and net._scope == nil, "Cleanup did not release scope")
+		context.Net.Broadcast({ Kind = EventProtocol.Kind.Ended })
+		context.Net.SendTo(value.RealId, { Kind = EventProtocol.Kind.Ended })
+		assert(#sent == 1, "Released context sent state")
+		assert(
+			context.GetPlayer(value.RealId) == nil and context.GetParticipantId(player) == nil,
+			"Expired identity lookup"
+		)
+		assert(not pcall(context.Net.OnInput, function() end, function()
+			return true
+		end), "Expired registration accepted")
+	end)
+end
+
+function scenarios.EventNetScopeIsolation()
+	withCapturedState(function(sent)
+		local connection = net._inputConnection
+		assert(connection and connection.Connected, "Missing shared input connection")
+		assert(not pcall(EventNetService.new), "Duplicate network service constructed")
+		local oldId: string? = nil
+		local oldContext: EventTypes.EventContext? = nil
+		for index = 1, 2 do
+			local value = fixture()
+			local player = Players:GetPlayers()[1]
+			local received = 0
+			value.Registry:Register(definition(value, {
+				Start = function(context)
+					received = 0
+					local scope = net._scope
+					assert(scope, "Fixture did not register scope")
+					assert(not pcall(net.RegisterScope, net, scope), "Duplicate scope accepted")
+					context.Net.OnInput(function(id)
+						assert(id == value.RealId, "Resolved against another fixture")
+						received += 1
+					end, function(id)
+						return id == value.RealId
+					end)
+					if index == 2 then
+						assert(oldId and oldContext, "First fixture did not capture its scope")
+						net:_receive(player, inputFor(oldId))
+						assert(
+							received == 0,
+							"Cross-fixture replay dispatched: " .. oldId .. " -> " .. scope.InstanceId
+						)
+						assert(oldId ~= scope.InstanceId, "Fresh fixture reused an InstanceId")
+						local before = #sent
+						oldContext.Net.SendTo(value.RealId, { Kind = EventProtocol.Kind.Ended })
+						oldContext.Net.Broadcast({ Kind = EventProtocol.Kind.Ended })
+						net:ReleaseScope(oldId)
+						assert(#sent == before and net._scope == scope, "Stale context affected newer scope")
+					end
+					net:_receive(player, inputFor(scope.InstanceId))
+					assert(received == 1, "Fresh input was lost or dispatched twice")
+					oldId, oldContext = scope.InstanceId, context
+				end,
+				Run = function(context)
+					eliminateSimulated(value, context)
+				end,
+			}))
+			-- Two matches give fixture 1 a MatchId=2 id, so the stale replay stays distinct.
+			start(value, nil, if index == 1 then Config.Debug.CompletedMatchCount else nil)
+			finished(value, "Winner")
+			assert(net._scope == nil and next(net._buckets) == nil, "Fixture left network state")
+			assert(net._inputConnection == connection and connection.Connected, "Fixture replaced input connection")
+			for _, item in value.Connections do
+				item:Disconnect()
+			end
+		end
+	end)
+end
+
+function scenarios.EventNetOutboundState()
+	withCapturedState(function(sent)
+		local value = fixture()
+		local player = Players:GetPlayers()[1]
+		value.Registry:Register(definition(value, {
+			Start = function(context)
+				assert(context.TestProfile, "Harness lost its timing profile")
+				assert(
+					context.GetPlayer(value.RealId) == player and context.GetParticipantId(player) == value.RealId,
+					"Context identity lookup failed"
+				)
+				local payload = {
+					Kind = EventProtocol.Kind.Locked,
+					LockedCount = 0,
+					InstanceId = "wrong",
+					MatchId = -1,
+					Round = -1,
+					EventId = "wrong",
+				}
+				context.Net.SendTo(value.RealId, payload)
+				context.Net.SendTo("test:01", payload)
+				context.Net.SendTo("missing", payload)
+				assert(#sent == 1, "SendTo did not ignore simulated/unknown ids")
+				local message = sent[1].Payload
+				local scope = net._scope
+				assert(
+					scope
+						and message.InstanceId == scope.InstanceId
+						and message.EventId == "HarnessFixture"
+						and message.MatchId == context.MatchId
+						and message.Round == context.Round,
+					"Scope metadata not stamped"
+				)
+				assert(
+					message.Kind == EventProtocol.Kind.Locked and message.LockedCount == 0 and message ~= payload,
+					"Payload body lost"
+				)
+				assert(payload.InstanceId == "wrong" and payload.MatchId == -1, "Stamp mutated event payload")
+				context.Net.Broadcast({ Kind = EventProtocol.Kind.Locked, LockedCount = 0 })
+				assert(#sent == 2, "Broadcast omitted alive player")
+			end,
+			Run = function(context)
+				assert(value.Players:Eliminate(value.RealId, "Harness audience"))
+				context.Net.Broadcast({ Kind = EventProtocol.Kind.Locked, LockedCount = 0 })
+				assert(#sent == 3, "Broadcast omitted eliminated player")
+				assert(value.Players:SetSpectating(value.RealId))
+				context.Net.Broadcast({ Kind = EventProtocol.Kind.Locked, LockedCount = 0 })
+				assert(#sent == 4, "Broadcast omitted spectating player")
+				value.Players:RemovePlayer(player)
+				context.Net.Broadcast({ Kind = EventProtocol.Kind.Ended })
+				value.Players:AddPlayer(player)
+				context.Net.Broadcast({ Kind = EventProtocol.Kind.Ended })
+				assert(#sent == 4, "Broadcast included removed/lobby player")
+				for _, item in sent do
+					assert(item.Player == player, "Wrong outbound recipient")
+				end
+				manager(value):Stop("Outbound state verified")
+			end,
+		}))
+		start(value)
+		finished(value, "Aborted")
+	end)
+end
 
 function scenarios.PlayerMappingLifecycle()
 	local value = fixture()
@@ -302,6 +726,15 @@ function scenarios.ServicesAndRegistry()
 	local context: EventTypes.EventContext = {
 		MatchId = 0,
 		Round = 0,
+		Random = Random.new(Config.Debug.RandomSeed),
+		TestProfile = true,
+		GetPlayer = function()
+			return nil
+		end,
+		GetParticipantId = function()
+			return nil
+		end,
+		Net = { SendTo = function() end, Broadcast = function() end, OnInput = function() end },
 		GetAliveIds = function()
 			return {}
 		end,
@@ -801,6 +1234,7 @@ local function releaseFixture()
 			task.wait(Config.Match.ActivePollSeconds)
 		end
 		assert(not currentFixture.Manager:GetDebugSnapshot().LoopActive, "Fixture manager did not stop")
+		assert(net._scope == nil, "Fixture manager leaked its network scope")
 	end
 	for _, connection in currentFixture.Connections do
 		connection:Disconnect()
@@ -813,6 +1247,7 @@ function Harness.RunScenario(name: string)
 	assert(not running and not script:GetAttribute("Running"), "Harness already running")
 	assert(name == "All" or scenarios[name], "Unknown scenario")
 	running = true
+	local startedAt = os.clock()
 	-- Attributes are inspectable across Studio MCP's separate module-require environment.
 	script:SetAttribute("Running", true)
 	script:SetAttribute("Passed", 0)
@@ -867,6 +1302,7 @@ function Harness.RunScenario(name: string)
 	script:SetAttribute("CurrentScenario", nil)
 	script:SetAttribute("Passed", snapshot.Passed)
 	script:SetAttribute("Failed", snapshot.Failed)
+	script:SetAttribute("ElapsedSeconds", os.clock() - startedAt)
 	print(string.format("[DeadAir Harness] COMPLETE: %d passed, %d failed", snapshot.Passed, snapshot.Failed))
 	return snapshot
 end

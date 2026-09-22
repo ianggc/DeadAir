@@ -1,5 +1,8 @@
 --!strict
 
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local EventProtocol = require(ReplicatedStorage.Shared.Net.EventProtocol)
+
 -- Cancellation contract:
 -- Start/Run may yield, but must cooperate via context.Wait() or IsCancelled().
 -- Wait returns false after cancellation; return immediately and stop applying effects.
@@ -12,6 +15,12 @@
 -- must not yield either. A non-yielding infinite loop cannot be preempted by a timeout.
 -- TimeoutSeconds bounds Start + preparation + Run. MatchSnapshot.Deadline is an
 -- absolute workspace:GetServerTimeNow() timestamp; only the server ends the event.
+-- Event flow uses RemoteEvents only, never RemoteFunctions. Input handlers and
+-- eligibility predicates must not yield; RoundManager guards both with immediate().
+-- Select participants before OnInput; registration is once per event instance.
+-- Publish results before eliminating: an elimination can cancel the event worker.
+-- Cancellation stops input immediately. Outbound sends remain available during
+-- Cleanup and expire only when the manager releases the network scope afterwards.
 
 export type EventContext = {
 	MatchId: number,
@@ -21,6 +30,18 @@ export type EventContext = {
 	IsCancelled: () -> boolean,
 	Wait: (seconds: number) -> boolean,
 	Log: (message: string) -> (),
+	Random: Random,
+	TestProfile: boolean, -- Constant; accelerated timings only in the explicit Studio harness.
+	GetPlayer: (id: string) -> Player?,
+	GetParticipantId: (player: Player) -> string?,
+	Net: {
+		SendTo: (id: string, payload: any) -> (),
+		Broadcast: (payload: any) -> (),
+		OnInput: (
+			handler: (participantId: string, payload: EventProtocol.InputPayload) -> (),
+			isEligible: (participantId: string) -> boolean
+		) -> (),
+	},
 }
 
 export type Event = {
