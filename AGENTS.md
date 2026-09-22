@@ -66,7 +66,10 @@ The standalone analyzer may warn that file-watcher registration is unavailable; 
 - Event selection is random. **Do not repeat the previous event when another eligible event exists.** If the previous event is the only eligible event, repeat it as an emergency fallback; this must not abort the match or create multiple winners.
 - Server owns event outcomes and elimination decisions.
 - Timer deadlines are absolute timestamps from `workspace:GetServerTimeNow()`. Future clients subtract that same server clock; actual event completion remains server-controlled.
-- First implementation milestone is foundation only: shared types/config, match/player state, round lifecycle, event registry/interface, and an internal dummy/test event. Do not build real launch-event logic until that architecture is approved and validated.
+- Event client traffic uses RemoteEvents only. **Never use a RemoteFunction for event flow**: `InvokeClient` yields, can hang indefinitely, and errors when the client leaves, which breaks the non-yield and cancellation contracts. All inbound client payloads are shape-checked, rate-limited, matched against the active event instance token, and resolved to a participant from the authenticated `Player` argument — never from a client-supplied id.
+- Events must publish their result to clients **before** applying eliminations, because the round manager cancels the active event as soon as one or fewer contestants remain.
+- Milestone 1 (foundation) is complete, validated, and committed: shared types/config, match/player state, round lifecycle, event registry/interface, and an internal dummy/test event.
+- Milestone 2 is the Split or Steal vertical slice only — event transport, the minimum `EventContext` extension, the event module, and a minimal client view. Architecture is approved in `docs/MILESTONE_2_PLAN.md`. Do not start the other five events, economy, progression, persistence, or polish inside Milestone 2.
 
 ## Game decisions (Established)
 
@@ -88,12 +91,18 @@ The standalone analyzer may warn that file-watcher registration is unavailable; 
 ### Launch events
 
 1. **Split or Steal**
-   - Randomly selects 2 players.
+   - Randomly selects 2 players, uniformly at random with no recent-selection weighting.
    - Both secretly choose Split or Steal within 12 seconds.
    - Split + Split: both survive.
    - Split + Steal: Split player is eliminated; Steal player survives.
    - Steal + Steal: both are eliminated.
    - Power-ups may not reveal the opponent's choice.
+   - Lifecycle: Announce (3s) → Decision (12s max) → Suspense (2s) → Reveal (4s) → End, plus a 5s timeout buffer for a 26s derived event timeout. Keep the values in shared config.
+   - No choice by the deadline counts as Split. The first valid choice is final. Resolve as soon as both choices are locked rather than waiting out the timer.
+   - A disconnected selected contestant forfeits: the other survives regardless of their own choice, and the disconnected contestant's locked choice is not honoured. If both disconnect, apply no event eliminations and end cleanly.
+   - Minimum 2 contestants. Mutual Steal at two remaining ends the match with no winner; this is intentional, not a bug.
+   - Non-selected in-match contestants get a live simplified observer view. No choice value reaches any client before the reveal.
+   - See `docs/MILESTONE_2_PLAN.md` for the implementation architecture.
 
 2. **Vote-Off**
    - Only valid with at least 5 contestants remaining.
@@ -230,6 +239,6 @@ Save implementation has its own approval gate. Never claim persistence works unl
 - Final public-facing subtitle/name and trademark/search clearance.
 - Exact full cosmetic catalog.
 - Exact item unlock schedule by level beyond approved categories.
-- Exact event timers/cooldowns that are not explicitly fixed above.
+- Exact event timers/cooldowns that are not explicitly fixed above. Split or Steal's are now Established; the other five events' are not.
 - Exact Marty's Mercy trigger/eligibility formula where the master plan does not already specify it.
 - Any new event, monetization mechanic, progression track, rarity tier, power-up, currency, or major system not in the approved plan.

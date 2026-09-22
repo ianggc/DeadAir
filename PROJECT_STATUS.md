@@ -6,9 +6,9 @@ This file is the fast session-context document. Read `AGENTS.md` for operating r
 
 ## Current phase
 
-**Milestone 1 final review fixes validated; ready for checkpoint review and commit.**
+**Milestone 1 committed (`34c661f`). Milestone 2 architecture approved; implementation not started.**
 
-The server match foundation and internal Studio harness are implemented. The six launch events and all later systems remain unimplemented. No Milestone 2 work has begun.
+The server match foundation and internal Studio harness are implemented and committed. Milestone 2 is the Split or Steal vertical slice: a validated client/server event transport, the minimum `EventContext` extension, the `SplitOrSteal` server module, and a minimal client event view. The approved architecture is `docs/MILESTONE_2_PLAN.md`. No Milestone 2 code has been written. The other five launch events and all later systems remain unimplemented.
 
 ## Tooling status
 
@@ -153,16 +153,42 @@ Known limitations:
 - Starter client/Hello scripts and `default.project.json` are unchanged. No client remotes, UI, real events, economy, progression, persistence, purchases, or comeback systems were added.
 - No commit or push was performed.
 
+## Second implementation milestone — approved, not implemented
+
+**Split or Steal vertical slice only.** Full architecture, remote contract, lifecycle, test matrix, and implementation order: `docs/MILESTONE_2_PLAN.md`.
+
+Approved Split or Steal decisions (Established 2026-09-21):
+
+- Lifecycle: Announce → Decision → Suspense → Reveal → End. The server resolves before the reveal, but no choice or result information reaches any client until the reveal payload.
+- Timings: Announce 3s, Decision 12s maximum, Suspense 2s, Reveal 4s, timeout buffer 5s, derived event timeout 26s. Centralized and configurable.
+- No choice by the deadline counts as Split.
+- First valid choice is final; no changing after lock.
+- Resolve as soon as both valid choices are locked; do not wait out the timer.
+- A disconnected selected contestant forfeits; the other survives regardless of their own choice; the disconnected contestant's locked choice is not honoured.
+- Both disconnect: no event eliminations, clean end. Normal match/player-state handling owns their departures.
+- MinParticipants 2. Mutual Steal at two remaining ends the match with no winner — intentional.
+- Uniform random selection, no recent-selection weighting.
+- Non-selected in-match contestants get the live simplified observer view.
+- Text-only Marty subtitle during Announce; no voice/audio system yet.
+
+Planned files: `src/shared/Net/EventProtocol.luau`, `src/server/Services/EventNetService.luau`, `src/server/Events/SplitOrSteal.luau`, `src/client/Events/EventClientRouter.luau`, `src/client/Events/SplitOrStealClient.luau`, `src/client/Ui/EventUi.luau`; plus modifications to `default.project.json`, `GameConfig`, `EventTypes`, `PlayerStateService`, `RoundManager`, `init.server.luau`, `init.client.luau`, and the Studio harness.
+
+Out of Milestone 2 scope: the other five events, Airtime, XP, levels, persistence, cosmetics, shop, inventory, power-ups, Marty's Mercy, paid revive, monetization, final polish, multiple maps, lobby overhaul, Marty voice, match HUD, spectator camera.
+
 ## Still unresolved / approval gates
 
 - Final public-facing subtitle/name and trademark/search clearance.
 - Exact cosmetic catalog.
 - Exact per-level unlock schedule beyond approved categories.
-- Exact timers/cooldowns not already established.
+- Exact timers/cooldowns not already established. Split or Steal's are now Established; the other five events' are not.
 - Exact Marty's Mercy trigger/eligibility math where not explicitly defined.
 - Save-system implementation details.
 - Any new event, power-up, rarity, currency, monetization mechanic, progression track, or major system.
 
 ## Next recommended action
 
-Review the final Milestone 1 fixes and make the checkpoint commit in GitHub Desktop, for example `Complete Milestone 1 foundation and review fixes`. No commit or push has been performed. Milestone 2 requires separate approval.
+Milestone 1 is committed as `34c661f`. The Milestone 2 architecture in `docs/MILESTONE_2_PLAN.md` is approved and the documentation changes recording it are uncommitted.
+
+1. Commit the documentation batch in GitHub Desktop, for example `Add approved Milestone 2 architecture plan`.
+2. Hand Codex step 1 of the implementation order in `docs/MILESTONE_2_PLAN.md` section 11. Work one step at a time; each step ends with `stylua --check src`, `selene src`, and the pinned Luau analysis before the next begins.
+3. Section 5.1 of the plan lists behaviours derived from the approved decisions rather than stated verbatim. Skim it once before implementation starts — any of them can still be vetoed.

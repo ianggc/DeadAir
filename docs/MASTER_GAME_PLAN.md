@@ -135,12 +135,26 @@ See `AGENTS.md` for the operational rules.
 
 ### 1. Split or Steal
 - Type: Social.
-- Randomly selects 2 contestants.
+- Randomly selects 2 contestants, uniformly at random with no recent-selection weighting.
 - Both secretly choose Split or Steal within 12 seconds.
 - Split + Split: both survive.
 - Split + Steal: Split player eliminated; Steal player survives.
 - Steal + Steal: both eliminated.
 - Power-ups cannot reveal the opponent's choice.
+
+**Resolved behaviour — Established (2026-09-21):**
+- Presentation lifecycle: Announce → Decision → Suspense → Reveal → End. The server determines the result before the reveal, but no choice or result information reaches any client until the reveal payload.
+- Phase timings: Announce 3s, Decision 12s maximum, Suspense 2s, Reveal 4s, timeout safety buffer 5s. Derived worst-case event timeout: 26s. Keep these centralized and configurable.
+- No choice by the deadline counts as Split.
+- The first valid choice is final; contestants cannot change it after locking.
+- Resolve as soon as both valid choices are locked. Do not wait out the remaining decision timer.
+- A selected contestant who disconnects forfeits: the remaining selected contestant survives regardless of their own choice, and the disconnected contestant's locked choice is not honoured.
+- If both selected contestants disconnect, apply no additional event eliminations and end the event cleanly.
+- Minimum contestants: 2. At exactly two contestants remaining the event is allowed, and mutual Steal eliminates both, legitimately ending the match with no winner. Mutual greed resulting in nobody winning is intentional Dead Air gameplay.
+- Non-selected in-match contestants receive a live simplified observer view: selected contestants, shared countdown, anonymous locked count, suspense, then the simultaneous reveal.
+- Marty's pre-event explanation is text subtitle only until the voice system exists.
+
+See `docs/MILESTONE_2_PLAN.md` for the implementation architecture.
 
 ### 2. Vote-Off
 - Type: Social.
@@ -376,6 +390,12 @@ Foundation only. Do not implement the six real events yet.
 9. Ian reviews and approves architecture.
 10. Only then begin implementing the six real launch events.
 
+## Second milestone — Established development approach
+
+One real event end to end in multiplayer: **Split or Steal**. Introduce only the minimum reusable systems that event genuinely requires — a validated client/server event transport, the smallest necessary `EventContext` extension, and a minimal client event view. The other five events, economy, progression, persistence, and polish stay out.
+
+The full architecture, lifecycle, remote contract, test matrix, and implementation order live in `docs/MILESTONE_2_PLAN.md`.
+
 ---
 
 # 12. Open Decisions
@@ -385,7 +405,7 @@ These remain unresolved and must be approved before dependent implementation:
 - Final public-facing subtitle/name and Roblox/trademark clearance.
 - Exact cosmetic catalog.
 - Exact level-by-level unlock schedule.
-- Exact timers/cooldowns not explicitly established above.
+- Exact timers/cooldowns not explicitly established above. Split or Steal's timings are now Established; the other five events' are not.
 - Exact Marty's Mercy trigger/eligibility/revive-count formula.
 - Save-system implementation details.
 - Any new event, monetization mechanic, power-up, rarity tier, currency, progression track, or major system not documented here.
