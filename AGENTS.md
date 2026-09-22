@@ -44,15 +44,28 @@ Labels used in project docs:
 - Luau; one responsibility per ModuleScript; clear names; short comments explaining *why*.
 - Config values such as timers, payouts, player counts, prices, and XP values belong in shared configuration, not hard-coded throughout logic.
 - StyLua and Selene are installed. Before saying code work is done, run the relevant formatting/lint checks and fix reported issues.
-- Current checks: `stylua --check src` and `selene src`.
+- Current checks: `stylua --check src`, `selene src`, and the Luau type analysis below. Retain `--!strict`.
+- Tools are pinned in `rokit.toml`. Run `rokit install`; on first setup, if Rokit requires trust for the analyzer, run `rokit add JohnnyMorganz/luau-lsp@1.70.0 --force`.
+- From the project root in PowerShell, run this exact analysis sequence (requires network access for the pinned upstream Roblox definitions; no VS Code installation is needed):
+
+```powershell
+Invoke-WebRequest 'https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/1.70.0/scripts/globalTypes.PluginSecurity.d.luau' -UseBasicParsing -OutFile "$env:TEMP/DeadAir-Roblox-1.70.0.d.luau" -ErrorAction Stop
+rojo sourcemap default.project.json --output "$env:TEMP/DeadAir-sourcemap.json"
+if ($LASTEXITCODE -ne 0) { throw 'Rojo sourcemap failed' }
+luau-lsp analyze --platform roblox --sourcemap "$env:TEMP/DeadAir-sourcemap.json" --definitions "$env:TEMP/DeadAir-Roblox-1.70.0.d.luau" src
+if ($LASTEXITCODE -ne 0) { throw 'Luau type analysis failed' }
+```
+
+The standalone analyzer may warn that file-watcher registration is unavailable; the fresh source map makes watch mode unnecessary. This CLI check does not inspect Studio's built-in Script Analysis window.
 
 ## Core architecture (Established direction)
 
 - Round manager lifecycle: waiting room → countdown → host intro → rounds/events → finale/winner → rewards → reset.
 - Player states include alive, eliminated, spectating, and revived.
 - Events are modular/self-contained and must use a consistent interface so new events can be added without rewriting existing event logic.
-- Event selection is random and **the same event may not run twice consecutively**.
+- Event selection is random. **Do not repeat the previous event when another eligible event exists.** If the previous event is the only eligible event, repeat it as an emergency fallback; this must not abort the match or create multiple winners.
 - Server owns event outcomes and elimination decisions.
+- Timer deadlines are absolute timestamps from `workspace:GetServerTimeNow()`. Future clients subtract that same server clock; actual event completion remains server-controlled.
 - First implementation milestone is foundation only: shared types/config, match/player state, round lifecycle, event registry/interface, and an internal dummy/test event. Do not build real launch-event logic until that architecture is approved and validated.
 
 ## Game decisions (Established)

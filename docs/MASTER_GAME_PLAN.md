@@ -53,7 +53,7 @@ Waiting room → host intro → random event → elimination/survival → specta
 - Countdown once minimum is reached: 30 seconds.
 - Target match length: 10–15 minutes.
 - Event selection: random.
-- The same event may not run twice consecutively.
+- Do not repeat the previous event when another eligible event exists. If the previous event is the only currently eligible event, it may repeat as an emergency fallback rather than aborting the match or declaring multiple survivors winners.
 - Last contestant standing wins.
 
 **Eliminated players — Established:** spectate and may return through Marty's Mercy.
@@ -268,6 +268,8 @@ Required MVP systems:
 - persistence validation
 
 Clients send only inputs such as votes, choices, movement/action input, and button presses.
+
+**Timer contract — Established:** the server supplies an absolute deadline based on `workspace:GetServerTimeNow()`. Future clients calculate `remaining = deadline - workspace:GetServerTimeNow()`. Actual event completion remains server-authoritative.
 
 **Performance target — Established:** smooth experience for up to 24 contestants on mobile and PC.
 

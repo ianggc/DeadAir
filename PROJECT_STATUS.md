@@ -6,9 +6,9 @@ This file is the fast session-context document. Read `AGENTS.md` for operating r
 
 ## Current phase
 
-**Pre-production / technical foundation.**
+**Milestone 1 final review fixes validated; ready for checkpoint review and commit.**
 
-Tooling and project workflow are set up. Real gameplay implementation has not begun yet.
+The server match foundation and internal Studio harness are implemented. The six launch events and all later systems remain unimplemented. No Milestone 2 work has begun.
 
 ## Tooling status
 
@@ -20,7 +20,7 @@ Tooling and project workflow are set up. Real gameplay implementation has not be
 - `selene src` currently passes with 0 errors / warnings / parse errors.
 - `stylua --check src` currently passes.
 - `AGENTS.md` and `CLAUDE.md` are active agent instructions.
-- Codex CLI is installed; Studio MCP is believed connected.
+- Codex CLI is installed; Studio MCP connection, Rojo synchronization, Output reading, and Play/Stop controls were verified during Milestone 1 validation.
 - Claude ↔ Codex MCP bridge is not confirmed working yet; Claude usage limits interrupted troubleshooting. Do not depend on that bridge for development.
 
 ## Approved game foundation
@@ -32,7 +32,7 @@ Tooling and project workflow are set up. Real gameplay implementation has not be
 - Target match length: 10–15 minutes.
 - Host: **Marty Sterling**.
 - Launch events: Split or Steal, Vote-Off, Mystery Doors, Hot Mic, Marty Says, Red Light Green Light.
-- Same event cannot run twice consecutively.
+- Do not repeat the previous event when another eligible event exists. Repeat the previous event only if it is the sole eligible event, including in production.
 - Eliminated players spectate; earned comeback mechanic is **Marty's Mercy**.
 - Airtime is the only launch currency.
 - XP/levels cap at 25 at launch.
@@ -90,16 +90,68 @@ Power-ups do not use rarity tiers.
 
 **Foundation only. Do not build the six real launch events yet.**
 
-Planned milestone:
-1. Shared config/types.
-2. Match state machine.
-3. Player state service.
-4. Round lifecycle / round manager skeleton.
-5. Event registry + consistent base event interface.
-6. Internal dummy/test event to validate lifecycle.
-7. Studio playtest of the full lobby → event → elimination/test state → reset loop.
-8. Run StyLua and Selene.
-9. Ian reviews and approves before real event implementation.
+Implemented files:
+
+- `src/shared/Config/GameConfig.luau`: centralized settings and state constants; harness disabled by default.
+- `src/shared/Types/GameTypes.luau`: match/player state and snapshot types.
+- `src/server/Services/PlayerStateService.luau`: roster membership, elimination/spectating, disconnect handling, and reset.
+- `src/server/Services/MatchStateService.luau`: validated state transitions and copied snapshots.
+- `src/server/RoundManager.luau`: countdown, locked roster, event lifecycle, winner checks, cancellation, cleanup, and reset.
+- `src/server/Events/EventTypes.luau`: consistent Start/Run/Eliminate/Cleanup interface and restricted server context.
+- `src/server/Events/EventRegistry.luau`: eligibility and random selection, with sole-eligible-event repeat fallback and required production timeouts.
+- `src/server/Events/DebugEvent.luau`: deterministic internal test event, excluded from normal registration.
+- `src/server/Debug/StudioTestHarness.luau`: solo validation with one real player and simulated participant records.
+- `src/server/init.server.luau`: server bootstrap and player join/leave wiring.
+
+Approved foundation behavior:
+
+- Normal flow: WaitingForPlayers → Countdown → Intro → EventStarting → EventActive → EventEnding → CheckWinner → next event or MatchEnding → Reset → WaitingForPlayers.
+- Countdown cancels below six, including a brief drop between manager updates. The roster locks at Intro; late joins wait for the next match.
+- Eliminations take effect immediately; eliminated contestants become Spectating during EventEnding. No spectator camera is implemented.
+- Zero survivors means no winner. Event errors abort/reset without a winner. Character death does not automatically eliminate a contestant.
+- Revived is reserved in the state types; no revive mechanic or production revive operation exists.
+- Prefer another eligible event over the previous event. If the previous event is the sole eligible event, it may repeat in production as well as the harness. Actual ineligibility (for example, not meeting an event's minimum count) still produces a safe abort, never multiple winners.
+- The start gate ignores previous-match history, and event history resets between matches. Unexpected manager errors trigger cleanup and reset both services; failed recovery attempts retry before starting another match. Completed Winner/NoWinner results survive shutdown.
+- MatchStateService supports explicit `ClearEventId` transitions and an emergency `Recover()` that restores WaitingForPlayers and clears round/event/deadline/result fields.
+- Harness execution and simulated contestants require both `RunService:IsStudio()` and `Debug.EnableStudioHarness = true`.
+- Production/non-StudioOnly events must supply a finite, positive `TimeoutSeconds`; the registry supplies no default. The configured 10-second value remains DebugEvent/test-only.
+- Deadlines use absolute `workspace:GetServerTimeNow()` timestamps. Future clients calculate `deadline - workspace:GetServerTimeNow()`; the server remains authoritative over completion. EventTypes documents cooperative cancellation, event-owned resource cleanup, and the timeout covering Start + preparation + Run.
+- Idle polling is 0.5 seconds, active polling is 0.05 seconds, and incomplete recovery retries after 1 second; all are in GameConfig.
+- Production presentation timings remain undecided. The foundation has no presentation pauses outside the test profile.
+
+Validation on 2026-09-21:
+
+- `stylua --check src`: passed.
+- `selene src`: passed with 0 errors, 0 warnings, 0 parse errors.
+- Studio Play in `Dead Air.rbxl`, with one real player: **26 scenarios passed, 0 failed** in the final cleanup run. All 25 previous review scenarios remain; `StopDuringFinalElimination` verifies shutdown inside the final elimination callback preserves the winner and cleans up exactly once.
+- Scenarios: ActiveDepartures, BelowMinimum, CleanupFailure, ClearEventAndRecoverState, CountdownDrop, EligibilityChanges, EliminateFailure, EliminationAndLateJoin, FullLoop, NoEligibleEvent, ProductionFallbackAndNewMatch, ProductionTimeoutValidation, RecoveryRetriesBothServices, RunFailure, ServerDeadlines, ServicesAndRegistry, ShutdownPreservesNoWinner, ShutdownPreservesWinner, StaleCallbackNextEvent, StartFailure, StartGateRecovery, StopDuringEvent, Timeout, UnexpectedRecovery, ZeroSurvivors.
+- FullLoop completed two matches with five DebugEvent rounds each and checked the exact lifecycle sequence and reset state.
+- The first run exposed an error-reporting bug: a later failure could replace the original elimination-callback error. It was fixed before the final passing run.
+- The first final-review run had 24 passes and 1 failure: immediate countdown cancellation could complete the background loop before Start returned, defeating the duplicate-start assertion. Startup now reserves the loop and uses `task.defer`; the subsequent full run passed all 25 scenarios.
+- Strict analysis with the installed Luau LSP 1.70.0 analyzer, cached Roblox definitions, and a temporary Rojo source map: exit code 0, no code diagnostics. `--!strict` is retained; legitimate issues were fixed with explicit service/self, event-token, state, transition, and test-fixture types. Deliberate test-only fault injection has narrowly scoped casts for replacing sealed instance methods.
+- The analyzer prints one tooling warning that file-watcher registration is unavailable in standalone mode; the check reads a freshly generated source map and current files and does not depend on watch mode.
+- Final cleanup pins Luau LSP 1.70.0 in `rokit.toml`. The exact PowerShell sequence in `AGENTS.md` downloads version-pinned upstream Roblox definitions, generates a fresh Rojo source map, and runs the analyzer without a VS Code dependency: exit 0, no code diagnostics. StyLua and Selene also passed again.
+- The final cleanup removes the early shutdown exit before CheckWinner after successful event unwinding. Event errors still abort, and Stop with multiple survivors still aborts; existing failure/shutdown scenarios passed.
+- No-eligible-event logging now waits until the minimum player count is present; selection behavior is unchanged. A separate Studio runtime check confirmed zero logs at zero waiting players and one diagnostic at six waiting players with an empty registry. Its first attempt used an invalid simulated ID prefix; the corrected check passed.
+- Failure scenarios intentionally emit abort warnings; their assertions verify cleanup, no winner, and reset.
+- A separate Play session with the harness disabled confirmed no automatic harness execution; test registry, simulated-player service, DebugEvent creation, and harness execution were rejected. Normal settings remained 6 players and 30 seconds.
+- Studio was returned to Edit mode. No scripts were edited through MCP, and no world layout was changed.
+
+Rerunning the harness:
+
+1. Set `Debug.EnableStudioHarness = true` in `src/shared/Config/GameConfig.luau` through the filesystem; keep `Scenario = "All"` or use one scenario name above.
+2. Confirm Rojo is connected, then start Studio Play with exactly one real player.
+3. Inspect server Output for `[DeadAir Harness] COMPLETE: 26 passed, 0 failed` when running All.
+4. Stop Play and restore the flag to `false`.
+
+Known limitations:
+
+- This proves server orchestration with simulated contestants, not six real networked clients, mobile behavior, or a published server.
+- Built-in Studio Script Analysis diagnostics could not be retrieved through the available MCP APIs. ScriptEditorService access was verified, but its documented API does not expose those results. The separate installed Luau analyzer passed; that does not claim verification of Studio's exact analysis-window output or solver version.
+- MCP's module-require environment returned a separate harness module state during inspection. Use Output and the running harness ModuleScript's runtime attributes (`Running`, `CurrentScenario`, and final `Passed`/`Failed`) for cross-environment inspection.
+- With the harness disabled, there are no production events, so the foundation intentionally remains waiting. It logs the no-eligible-event diagnostic only once enough players are waiting to start a match.
+- Starter client/Hello scripts and `default.project.json` are unchanged. No client remotes, UI, real events, economy, progression, persistence, purchases, or comeback systems were added.
+- No commit or push was performed.
 
 ## Still unresolved / approval gates
 
@@ -113,4 +165,4 @@ Planned milestone:
 
 ## Next recommended action
 
-Prepare a technical implementation roadmap for the first foundation milestone, then have Ian approve it before any code changes.
+Review the final Milestone 1 fixes and make the checkpoint commit in GitHub Desktop, for example `Complete Milestone 1 foundation and review fixes`. No commit or push has been performed. Milestone 2 requires separate approval.
