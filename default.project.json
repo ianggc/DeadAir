@@ -6,6 +6,11 @@
     "ReplicatedStorage": {
       "Shared": {
         "$path": "src/shared"
+      },
+      "DeadAirRemotes": {
+        "$className": "Folder",
+        "EventState": { "$className": "RemoteEvent" },
+        "EventInput": { "$className": "RemoteEvent" }
       }
     },
 

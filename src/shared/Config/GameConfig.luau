@@ -1,6 +1,42 @@
 --!strict
 
+local splitOrSteal = {
+	MinParticipants = 2,
+	ParticipantCount = 2,
+	AnnounceSeconds = 3,
+	DecisionSeconds = 12,
+	SuspenseSeconds = 2,
+	RevealSeconds = 4,
+	TimeoutBufferSeconds = 5,
+}
+splitOrSteal.TimeoutSeconds = splitOrSteal.AnnounceSeconds
+	+ splitOrSteal.DecisionSeconds
+	+ splitOrSteal.SuspenseSeconds
+	+ splitOrSteal.RevealSeconds
+	+ splitOrSteal.TimeoutBufferSeconds
+
+local debugSplitOrSteal = {
+	AnnounceSeconds = 0.25,
+	DecisionSeconds = 2,
+	SuspenseSeconds = 0.25,
+	RevealSeconds = 0.25,
+	TimeoutBufferSeconds = 2.25,
+}
+debugSplitOrSteal.TimeoutSeconds = debugSplitOrSteal.AnnounceSeconds
+	+ debugSplitOrSteal.DecisionSeconds
+	+ debugSplitOrSteal.SuspenseSeconds
+	+ debugSplitOrSteal.RevealSeconds
+	+ debugSplitOrSteal.TimeoutBufferSeconds
+
 local GameConfig = {
+	Net = table.freeze({
+		MaxInputsPerSecond = 5,
+		InputBurst = 5,
+		MaxInstanceIdLength = 64,
+	}),
+	Events = table.freeze({
+		SplitOrSteal = table.freeze(splitOrSteal),
+	}),
 	Match = table.freeze({
 		MinimumPlayers = 6,
 		CountdownSeconds = 30,
@@ -29,6 +65,7 @@ local GameConfig = {
 		Revived = "Revived" :: "Revived", -- Reserved; no revive mechanic in Milestone 1.
 	}),
 	Debug = table.freeze({
+		SplitOrSteal = table.freeze(debugSplitOrSteal),
 		EnableStudioHarness = false,
 		Scenario = "All",
 		CountdownSeconds = 3,

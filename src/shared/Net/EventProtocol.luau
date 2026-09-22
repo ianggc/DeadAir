@@ -1,0 +1,85 @@
+--!strict
+
+local Config = require(script.Parent.Parent.Config.GameConfig)
+
+export type Kind = "Started" | "Locked" | "Suspense" | "Revealed" | "Ended"
+export type Choice = "Split" | "Steal"
+export type Role = "Participant" | "Observer"
+export type Outcome = "Resolved" | "Forfeit" | "NoContest"
+
+export type ParticipantCard = { UserId: number, DisplayName: string }
+export type Header = {
+	Kind: Kind,
+	EventId: string,
+	InstanceId: string,
+	MatchId: number,
+	Round: number,
+}
+
+-- All phase timestamps are absolute workspace:GetServerTimeNow() values.
+export type StartedPayload = Header & {
+	Kind: "Started",
+	Role: Role,
+	Participants: { ParticipantCard }, -- Exactly two, ordered by participant id.
+	AnnounceUntil: number,
+	DecisionDeadline: number,
+	MartyLine: string,
+}
+export type LockedPayload = Header & {
+	Kind: "Locked",
+	LockedCount: number, -- 0–2; never identifies a contestant or choice.
+}
+export type SuspensePayload = Header & {
+	Kind: "Suspense",
+	SuspenseUntil: number,
+}
+export type RevealedPayload = Header & {
+	Kind: "Revealed",
+	Outcome: Outcome,
+	Choices: { [number]: Choice }?, -- Present only for Resolved; keyed by UserId.
+	AbsentUserIds: { number },
+	EliminatedUserIds: { number },
+	DisplayUntil: number,
+}
+export type EndedPayload = Header & { Kind: "Ended" }
+export type StatePayload = StartedPayload | LockedPayload | SuspensePayload | RevealedPayload | EndedPayload
+
+export type InputPayload = {
+	InstanceId: string,
+	Action: "Choose",
+	Choice: Choice,
+}
+
+local EventProtocol = {
+	Kind = table.freeze({
+		Started = "Started" :: "Started",
+		Locked = "Locked" :: "Locked",
+		Suspense = "Suspense" :: "Suspense",
+		Revealed = "Revealed" :: "Revealed",
+		Ended = "Ended" :: "Ended",
+	}),
+}
+
+function EventProtocol.ValidateInput(payload: unknown): InputPayload?
+	if type(payload) ~= "table" then
+		return nil
+	end
+	-- Read only wire fields, without traversal or invoking table metamethods.
+	local fields = payload :: { [string]: unknown }
+	local instanceId = rawget(fields, "InstanceId")
+	local action = rawget(fields, "Action")
+	local choice = rawget(fields, "Choice")
+	if type(instanceId) ~= "string" or #instanceId < 1 or #instanceId > Config.Net.MaxInstanceIdLength then
+		return nil
+	end
+	if action ~= "Choose" or (choice ~= "Split" and choice ~= "Steal") then
+		return nil
+	end
+	return {
+		InstanceId = instanceId,
+		Action = "Choose",
+		Choice = choice,
+	}
+end
+
+return table.freeze(EventProtocol)
