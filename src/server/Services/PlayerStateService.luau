@@ -12,6 +12,7 @@ PlayerStateService.__index = PlayerStateService
 export type Service = typeof(setmetatable(
 	{} :: {
 		_records: { [string]: Types.ParticipantSnapshot },
+		_playerById: { [string]: Player },
 		_studioHarness: boolean,
 		_waitingShortageVersion: number,
 	},
@@ -25,6 +26,7 @@ function PlayerStateService.new(studioHarness: boolean?): Service
 	end
 	return setmetatable({
 		_records = {} :: { [string]: Types.ParticipantSnapshot },
+		_playerById = {} :: { [string]: Player },
 		_studioHarness = studioHarness == true,
 		-- Remembers even a brief drop below the minimum between manager updates.
 		_waitingShortageVersion = 0,
@@ -33,6 +35,7 @@ end
 
 function PlayerStateService.AddPlayer(self: Service, player: Player): string
 	local id = "player:" .. player.UserId
+	self._playerById[id] = player
 	if not self._records[id] then
 		self._records[id] = {
 			Id = id,
@@ -60,9 +63,30 @@ end
 function PlayerStateService.RemoveParticipant(self: Service, id: string)
 	local record = self._records[id]
 	self._records[id] = nil
+	self._playerById[id] = nil
 	if record and record.State == State.Waiting and #self:GetWaitingIds() < Config.Match.MinimumPlayers then
 		self._waitingShortageVersion += 1
 	end
+end
+
+function PlayerStateService.GetPlayer(self: Service, id: string): Player?
+	return self._playerById[id]
+end
+
+function PlayerStateService.GetIdForPlayer(self: Service, player: Player): string?
+	local id = "player:" .. player.UserId
+	return if self._playerById[id] == player then id else nil
+end
+
+function PlayerStateService.GetInMatchIds(self: Service): { string }
+	local ids = {}
+	for id, record in self._records do
+		if record.InMatch then
+			table.insert(ids, id)
+		end
+	end
+	table.sort(ids)
+	return ids
 end
 
 function PlayerStateService.GetWaitingShortageVersion(self: Service): number

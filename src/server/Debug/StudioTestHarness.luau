@@ -192,6 +192,74 @@ end
 
 local scenarios: { [string]: () -> () } = {}
 
+function scenarios.PlayerMappingLifecycle()
+	local value = fixture()
+	local players = value.Players
+	local player = Players:GetPlayers()[1]
+	local id = value.RealId
+	assert(players:GetPlayer(id) == player, "Registered player lookup failed")
+	assert(players:GetIdForPlayer(player) == id, "Registered player reverse lookup failed")
+	assert(players:GetPlayer("missing") == nil, "Unknown participant resolved to a player")
+	assert(players:GetPlayer("test:01") == nil, "Simulated participant resolved to a player")
+	assert(PlayerStateService.new():GetIdForPlayer(player) == nil, "Unregistered player resolved to an id")
+
+	players:BeginMatch(players:GetWaitingIds())
+	assert(players:Eliminate(id, "Harness mapping lifecycle"))
+	assert(players:AddPlayer(player) == id, "Duplicate registration changed the id")
+	assert(players:GetSnapshot()[id].State == Config.PlayerState.Eliminated, "Duplicate registration reset state")
+	assert(players:SetSpectating(id))
+	assert(players:GetPlayer(id) == player and players:GetIdForPlayer(player) == id, "Spectating lost the mapping")
+	for _, record in players:GetSnapshot() do
+		for _, field in record do
+			assert(typeof(field) ~= "Instance", "Participant snapshot contains an Instance")
+		end
+	end
+	players:ResetMatch()
+	assert(players:GetPlayer(id) == player and players:GetIdForPlayer(player) == id, "Reset lost the mapping")
+
+	players:RemoveParticipant(id)
+	assert(players:GetPlayer(id) == nil and players:GetIdForPlayer(player) == nil, "Removal retained the mapping")
+	assert(players:GetSnapshot()[id] == nil, "Removal retained the participant")
+	players:RemoveParticipant(id)
+	assert(players:AddPlayer(player) == id, "Re-registration changed the id")
+	assert(players:GetPlayer(id) == player and players:GetIdForPlayer(player) == id, "Re-registration lost mapping")
+	players:RemovePlayer(player)
+	assert(players:GetPlayer(id) == nil and players:GetIdForPlayer(player) == nil, "RemovePlayer retained mapping")
+	assert(players:GetSnapshot()[id] == nil, "RemovePlayer retained the participant")
+end
+
+function scenarios.InMatchAudience()
+	local value = fixture()
+	local players = value.Players
+	assert(#players:GetInMatchIds() == 0, "Waiting contestants included in match audience")
+	players:BeginMatch({ "test:03", value.RealId, "test:02", "test:01" })
+	local expected = { value.RealId, "test:01", "test:02", "test:03" }
+	assert(table.concat(players:GetInMatchIds(), ",") == table.concat(expected, ","), "Audience is not sorted")
+	players:AddSimulatedParticipant("test:late")
+	assert(players:Eliminate("test:01", "Harness audience membership"))
+	assert(players:Eliminate("test:02", "Harness audience membership"))
+	assert(players:SetSpectating("test:02"))
+	assert(
+		table.concat(players:GetInMatchIds(), ",") == table.concat(expected, ","),
+		"Audience excluded eliminated/spectating contestants or included waiting contestants"
+	)
+	local copy = players:GetInMatchIds()
+	table.clear(copy)
+	assert(table.concat(players:GetInMatchIds(), ",") == table.concat(expected, ","), "Audience query mutated service")
+	players:RemoveParticipant("test:01")
+	assert(
+		table.concat(players:GetInMatchIds(), ",") == table.concat({ value.RealId, "test:02", "test:03" }, ","),
+		"Removed contestant remains in audience"
+	)
+	players:ResetMatch()
+	assert(#players:GetInMatchIds() == 0, "Reset retained a match audience")
+	players:BeginMatch({ "test:late", value.RealId })
+	assert(
+		table.concat(players:GetInMatchIds(), ",") == table.concat({ value.RealId, "test:late" }, ","),
+		"Next match audience retained stale membership"
+	)
+end
+
 function scenarios.ServicesAndRegistry()
 	local value = fixture()
 	assert(not pcall(function()
