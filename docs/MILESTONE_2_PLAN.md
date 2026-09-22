@@ -74,14 +74,16 @@ Read `AGENTS.md` for operating rules, `docs/MASTER_GAME_PLAN.md` for game design
                 SERVER (authoritative)                            CLIENT (display + intent)
 
 RoundManager._runEvent
-  ├─ generates EventToken (InstanceId)
+  ├─ generates InstanceId
+  ├─ creates and RegisterScope (identity/eligibility set, no handler yet)
   ├─ builds EventContext { ..., Random, GetPlayer,
   │                        GetParticipantId, Net }
   └─ SplitOrSteal:Start(context)              [non-yielding]
        ├─ selects 2 ids via context.Random
-       ├─ registers input handler
-       ├─ Net.SendTo(participant, Started + Token) ──────►  Router: role = Participant
-       └─ Net.Broadcast(Started, no Token)         ──────►  Router: role = Observer
+       ├─ calls context.Net.OnInput(handler, isEligible)  ← binds handler, scope active
+       │    (selection first: isEligible closes over the two selected ids)
+       ├─ Net.SendTo(participant, Started)        ──────►  Router: role = Participant
+       └─ Net.SendTo(observer, Started)           ──────►  Router: role = Observer
 
      :Run(context)                              [yielding]
        ├─ ANNOUNCE   Wait(3s)                               Marty subtitle + participant cards
@@ -97,9 +99,12 @@ RoundManager._runEvent
        └─ Wait(4s) best effort
 
 RoundManager._cleanup
-  ├─ cancels worker, releases net scope
-  └─ SplitOrSteal:Cleanup(context)              [non-yielding, idempotent]
-       └─ Net.Broadcast(Ended)                  ──────────►  Router tears down UI
+  ├─ token.Cancelled = true          ← inbound EventInput now rejected
+  ├─ task.cancel(worker)             ← existing M1 protected cancellation
+  ├─ SplitOrSteal:Cleanup(context)              [non-yielding, idempotent]
+  │   └─ Net.Broadcast(Ended)                  ──────────►  Router tears down UI
+  │        (outbound still permitted: scope registered, not yet released)
+  └─ ReleaseScope (scope inactive; outbound now no-ops too)
 ```
 
 **Privacy invariant.** A choice value exists only in server memory and in the `Revealed` payload. It is never written to an Attribute, a ValueObject, any replicated instance, or any pre-reveal payload. No payload before `Revealed` contains a choice, and `Locked` carries a count only — never who, never what.
@@ -116,13 +121,13 @@ Every payload carries the header `{ Kind, EventId, InstanceId, MatchId, Round }`
 
 | Kind | Audience | Contents |
 | --- | --- | --- |
-| `Started` | each in-match player individually | `Role` (`Participant`/`Observer`), `Participants` (`{UserId, DisplayName}` ×2), `AnnounceUntil`, `DecisionDeadline`, `MartyLine`; `Token` **only** in the two participant messages |
+| `Started` | each in-match player individually | `Role` (`Participant`/`Observer`), `Participants` (`{UserId, DisplayName}` ×2), `AnnounceUntil`, `DecisionDeadline`, `MartyLine` |
 | `Locked` | all in-match | `LockedCount` (0–2) only |
 | `Suspense` | all in-match | `SuspenseUntil` only — carries no result information |
-| `Revealed` | all in-match | `Outcome`, `Choices` (Resolved only), `EliminatedUserIds`, `DisplayUntil` |
+| `Revealed` | all in-match | `Outcome`, `Choices` (Resolved only), `AbsentUserIds`, `EliminatedUserIds`, `DisplayUntil` |
 | `Ended` | all in-match | header only |
 
-`Started` is sent per player rather than broadcast so the token cannot physically reach a non-participant. At 24 players or fewer the cost is irrelevant.
+`Started` is sent per player rather than broadcast because `Role` differs per recipient. At 24 players or fewer the cost is irrelevant. There is no secret token: build spec §6.2 removed it, since the `Player` argument on `OnServerEvent` is unforgeable and eligibility already restricts submission to the two selected contestants.
 
 `Started` carries both `AnnounceUntil` and `DecisionDeadline` as absolute `workspace:GetServerTimeNow()` timestamps, so the client renders the announce and decision phases from one message and survives a dropped packet. `Suspense` and `Revealed` are explicit messages because, under D-5, the decision phase can end early.
 
@@ -136,9 +141,9 @@ There is no target, player, result, or timer field. The client cannot express on
 
 Applied in order. Every failure is silent: drop the message, never error, never reply. No feedback channel an exploiter could probe.
 
-1. **Shape.** `type(payload) == "table"`; every field type-checked individually; `InstanceId` length-capped. Never iterate or `pairs()` a client table, and read only known keys — client tables can contain Instances and cycles.
+1. **Shape.** `type(payload) == "table"`; read only known keys (`InstanceId`, `Action`, `Choice`), validate each individually; cap `InstanceId` length. Never iterate or `pairs()` a client table, because it can contain Instances and cycles — which is also why unknown keys cannot be *detected*, only ignored. The validator returns a **fresh** table holding exactly the three known fields, so unknown extras are stripped at this boundary and the client's own table is never retained. A malformed known field rejects the message; an unknown extra field does not.
 2. **Rate limit.** Per-`Player` token bucket from config. Excess dropped. State is keyed by `Player` and cleared on `PlayerRemoving` and on scope release, so memory is bounded.
-3. **Active scope.** An event scope must be registered and not cancelled. Between rounds nothing is registered, so all traffic is dropped.
+3. **Active scope.** A scope must be registered **and** `scope.IsCancelled()` must be false. Between rounds nothing is registered, so all traffic is dropped. Inbound dispatch is gated on `IsCancelled()`, never on `IsActive()` — see 4.2.
 4. **Instance token.** `payload.InstanceId` must equal the active scope's id. This is what rejects replays from a previous round.
 5. **Identity.** The participant id is derived from the authenticated `player` argument via `PlayerStateService`. A client-supplied id or target is never read, because the payload has no such field.
 6. **Eligibility.** The resolved id must be one of the two selected participants, must still be `InMatch`, and must be `Alive` (or `Revived`).
@@ -154,6 +159,19 @@ Applied in order. Every failure is silent: drop the message, never error, never 
 This matters because `StudioTestHarness.luau` builds a fresh fixture per scenario across 26-plus scenarios. Constructing a net service per fixture would double-connect `OnServerEvent` and process every payload once per surviving connection. Construct it once at harness module scope and pass the same instance to every fixture's manager, exactly as production constructs it once in `init.server.luau`.
 
 Scope registration is per event instance and is released in `RoundManager._cleanup`; the service itself is never torn down.
+
+### 4.2 Scope state — two predicates, two directions
+
+A scope carries **both** predicates. They are not interchangeable, and each direction reads exactly one:
+
+| Predicate | True when | Gates | Used by |
+| --- | --- | --- | --- |
+| `IsCancelled()` | the event token is cancelled — stop, timeout, alive ≤ 1, recovery, or a newer event | **inbound** `EventInput` dispatch (ladder step 3) | `EventNetService.OnServerEvent` |
+| `IsActive()` | the scope is registered and `ReleaseScope` has not yet run | **outbound** `SendTo` / `Broadcast` | `context.Net.SendTo`, `context.Net.Broadcast` |
+
+They deliberately disagree during one window: between `token.Cancelled = true` and `ReleaseScope`, `IsCancelled()` is true while `IsActive()` is still true. That window **is** `Cleanup`, and the asymmetry is the point — a cancelled event must no longer *accept* a contestant's choice, but must still be able to *tell* clients the event ended. Without it, `Ended` could never be delivered on any cancellation path and every client would sit on the router watchdog until the next `Started`.
+
+After `ReleaseScope` both are terminal: inbound is rejected (no registered scope) and outbound no-ops.
 
 ---
 
@@ -185,8 +203,8 @@ Allocate the instance table only. No instances, no connections.
 1. Snapshot `context.GetAliveIds()`.
 2. Select two distinct ids uniformly at random using `context.Random` (D-9). Using the manager's seeded instance is what makes harness selection reproducible.
 3. Record `_selected`, `_choices = {}`, `_announceUntil = now + 3`, `_decisionDeadline = _announceUntil + 12`.
-4. Register the input handler via `context.Net.OnInput`.
-5. Send `Started` — per player, tokens only to the two participants, including the text-only Marty announce line (D-10).
+4. Register the input handler via `context.Net.OnInput`. **This must follow step 2**, because the event-supplied `isEligible` predicate closes over the two selected ids and cannot be built before selection.
+5. Send `Started` — per player, because `Role` differs per recipient — including the text-only Marty announce line (D-10). There is no token field; `InstanceId` travels in the header and is not a secret (build spec §6.2).
 
 #### Run(context) — the only yielding phase
 
@@ -248,7 +266,9 @@ Notification only. Logging and an optional targeted payload. No state change.
 
 #### Cleanup(context) — non-yielding, idempotent
 
-Guard flag; release the net scope; clear `_choices`; broadcast `Ended`. Must tolerate a partially completed `Start` — for example, cancellation between selection and the first send.
+Guard flag; clear `_choices`; broadcast `Ended`. Must tolerate a partially completed `Start` — for example, cancellation between selection and the first send.
+
+**The event does not release the net scope.** `ReleaseScope` is `RoundManager`'s, and it runs *after* `Cleanup` returns (see §4.2 and the build spec §3.6) — which is precisely what lets this `Ended` broadcast leave the server on a cancelled event.
 
 ### 5.1 Derived behaviours
 
@@ -292,7 +312,7 @@ Owns all lifecycle:
 
 - A single `EventState.OnClientEvent` connection.
 - A registry of `{ [EventId] = clientModule }`.
-- Tracks `_activeInstanceId`. **Any payload whose `InstanceId` differs from the active one tears down the previous view first.** This is the client-side stale-message guard and the between-rounds cleanup guarantee in one mechanism.
+- Tracks `_activeInstanceId`. **Started payloads always transition:** tear down old view, set `_activeInstanceId` to the new instance, set up new view. **All other payloads (Locked, Suspense, Revealed, Ended) must have `InstanceId == _activeInstanceId` to be processed; payloads for any other InstanceId are silently dropped.** This is the client-side stale-message guard: delayed packets from earlier events are rejected, not teardown triggers.
 - Calls the module's `Teardown()` on `Ended`, on a new `Started`, and on `LocalPlayer` respawn.
 - **Watchdog.** If a phase deadline passes with no follow-up message, the client falls back to a neutral waiting state. It never self-resolves, never auto-submits, and never guesses an outcome.
 
@@ -340,10 +360,10 @@ Each change is justified by a concrete Split or Steal requirement. Nothing else 
 | `Random: Random` | The event must select two contestants at random. Handing it the manager's seeded instance is the only way harness selection is reproducible. Events currently have no random source at all. |
 | `GetPlayer(id) -> Player?` | Needed to send to a participant. Returns `nil` for simulated or disconnected participants. |
 | `GetParticipantId(player) -> string?` | Needed by the net validator to resolve the authenticated sender. Never reads a client-supplied id. |
-| `Net: { SendTo, Broadcast, OnInput }` | The event has no way to reach a client today. Scoping this through the context rather than requiring a service directly lets the manager auto-stamp the instance token, no-op every call after cancellation, and release the handler in `_cleanup` — which is exactly what makes the lifecycle safe. `OnInput` wraps the handler in `RoundManager`'s local `immediate()` before registering it with the net service. |
+| `Net: { SendTo, Broadcast, OnInput }` | The event has no way to reach a client today. Scoping this through the context rather than requiring a service directly lets the manager auto-stamp the instance token, no-op every outbound call once the scope is released, and release the handler in `_cleanup` — which is exactly what makes the lifecycle safe. `OnInput` wraps the handler in `RoundManager`'s local `immediate()` before registering it with the net service. |
 | `TestProfile: boolean` | Lets an event choose accelerated harness timings without a second definition. Set by `RoundManager.new` from `registry:IsStudioHarness()`, which already requires both `RunService:IsStudio()` and `Config.Debug.EnableStudioHarness`. Required by 5.2; mirrors how the manager already picks `_countdownSeconds` and `_stageSeconds`. |
 
-`Random`, `GetPlayer`, `GetParticipantId`, and `Net` are cancellation-aware. After cancellation, `SendTo` and `Broadcast` no-op and `OnInput` dispatch stops, matching the existing behaviour where `GetAliveIds` returns `{}`. `TestProfile` is a constant for the lifetime of the manager.
+`Random`, `GetPlayer`, `GetParticipantId`, and `Net` are scope-aware, and the two directions part ways at cancellation (§4.2). On cancellation, `OnInput` dispatch stops immediately, matching the existing behaviour where `GetAliveIds` returns `{}`. Outbound `SendTo` and `Broadcast` keep working until `ReleaseScope` runs after `Cleanup`, so a cancelled event can still deliver `Ended`. `TestProfile` is a constant for the lifetime of the manager.
 
 ### `PlayerStateService` — two additions
 
@@ -399,9 +419,9 @@ New scenarios:
 - `SplitOrStealDuplicate` — a second submission from the same participant is rejected (D-8).
 - `SplitOrStealIneligible` — submissions from a non-selected contestant, an eliminated contestant, and a lobby-waiting player are all rejected.
 - `SplitOrStealWindowGuards` — submissions during Announce, Suspense, and Reveal are all rejected.
-- `SplitOrStealCancellation` — manager `Stop` mid-decision; zero eliminations; `Cleanup` once; net scope released.
+- `SplitOrStealCancellation` — manager `Stop` mid-decision; zero eliminations; `Cleanup` once; `Ended` still broadcast while a post-cancellation submission is rejected (§4.2); net scope released afterwards.
 - `SplitOrStealCleanupIdempotent` — double `Cleanup` is safe.
-- `EventNetValidation` — malformed payloads (non-table, wrong types, oversized string, missing fields, an Instance in a field) are all dropped without erroring.
+- `EventNetValidation` — payloads with a malformed **known** field (non-table, wrong types, oversized `InstanceId`, missing field, an Instance *in a known field*) are all dropped without erroring. A payload whose three known fields are valid stays valid even when it carries unknown extra fields; those are stripped and never reach event logic.
 - `EventNetRateLimit` — a burst beyond the budget is dropped, the connection survives, and a later legitimate submission still works.
 - `SplitOrStealTimeoutBudget` — asserts `TimeoutSeconds > Announce + Decision + Suspense + Reveal` for both the production and the debug profile.
 - `SplitOrStealProfileIsolation` — a registry constructed without the harness flag reports `TestProfile = false` and yields the production D-6 timings; the accelerated profile is unreachable outside the harness.
@@ -412,7 +432,7 @@ Scenarios run on the accelerated profile from 5.2. Every scenario, including two
 
 ### Requires real multi-client Studio
 
-Start Server plus two or three players. These cannot be faked in the harness.
+Start Server plus two or three real players. These cannot be faked in the harness. The harness automatically adds simulated contestants to reach `Config.Match.MinimumPlayers = 6` if fewer real players are present, so tests can run with 2–3 human testers + simulated roster fill.
 
 1. Full remote round trip in both directions with real `Player` instances.
 2. **Privacy.** With client A having chosen, inspect client B — the choice must be absent from B's memory and from replicated state until `Revealed`. Repeat with the roles reversed.
@@ -422,7 +442,7 @@ Start Server plus two or three players. These cannot be faked in the harness.
 6. Both participants close during the decision window.
 7. Late joiner arrives mid-event — receives nothing, UI stays clean, joins the next match.
 8. Mobile emulation on one client: touch targets usable, thumbstick and jump zones unobstructed.
-9. **Exploit smoke test** from one client's console: fire `EventInput` with a forged `InstanceId`, with a fabricated target field, with garbage types, and in a spam loop. Expected: all dropped, no server error, no state change, and the legitimate flow still works afterwards.
+9. **Exploit smoke test** from one client's console: fire `EventInput` with a forged `InstanceId`, with garbage types in the known fields, with fabricated extra fields (`Target`, `Outcome`, an Instance), and in a spam loop. Expected: forged ids, garbage known fields, and the spam excess are all dropped; a fabricated extra field is stripped and has **zero effect** — it never reaches event logic, changes no outcome, and grants no capability, so a submission carrying one is still counted as that participant's own valid choice. No server error, no unauthorized state change, and the legitimate flow still works afterwards.
 10. Two consecutive Split or Steal rounds, exercising the sole-eligible fallback, with correct teardown between them.
 11. Mutual greed at two contestants remaining: confirm the match ends `NoWinner` and resets cleanly (D-7).
 
@@ -461,7 +481,7 @@ Each step is independently reviewable and ends with the three static checks.
 7. **Register in `init.server.luau`.** First real end-to-end path.
    *Checkpoint: multi-client matrix items 1, 3, 4, 10.*
 8. **Hardening pass.** Multi-client items 2, 5, 6, 7, 8, 9, 11 — privacy, disconnects, mobile, exploit smoke test, mutual-greed finale.
-9. **`PROJECT_STATUS.md`** update, measured harness suite runtime, and session changelog per AGENTS rule 9.
+9. **`PROJECT_STATUS.md`** record: append the measured harness suite runtime and session changelog per AGENTS rule 9.
 
 Steps 1–5 are server-only and fully harness-verifiable. If Milestone 2 has to stop early, stopping after step 5 leaves a coherent, tested, unregistered module rather than a half-wired feature.
 

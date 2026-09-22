@@ -38,6 +38,8 @@ All values below are final. `TimeoutSeconds` is **computed from its components i
 | `TimeoutBufferSeconds` | `2.25` |
 | `TimeoutSeconds` | *derived* = `0.25 + 2 + 0.25 + 0.25 + 2.25` = **5.0** |
 
+**Timings only.** This profile deliberately does **not** restate `MinParticipants` or `ParticipantCount`; those are rules, not pacing, and are identical in both profiles. Read them from `Config.Events.SplitOrSteal` regardless of `TestProfile`, and select only the five timing values (plus the derived `TimeoutSeconds`) from the profile. The two tables have different shapes, so a single ternary returning one or the other and then reading `.MinParticipants` off the result is a `luau-lsp` error, not a silent `nil`.
+
 **Derivation.** The timeout must cover `Start` + one `_stageSeconds` wait + the whole of `Run`, because `RoundManager` sets the deadline before spawning the worker. Worst-case debug `Run` is `0.25 + 2 + 0.25 + 0.25` = 2.75s, plus `Debug.StageDelaySeconds` 0.5 = **3.25s**, against a 5.0s budget — 1.75s margin.
 
 **Scenario budget.** Fixed harness overhead per match is `Debug.CountdownSeconds` 3 + Intro 0.5 + finish 1.0 = **4.5s**. Per round it is `Run` + 1.0 (the pre-`Run` stage wait plus the `EventEnding` wait). Split or Steal eliminates at most 2 of 6 contestants per round, so a match needs 3 rounds (both Steal twice, then Split+Steal) to 5 rounds (one elimination per round).
@@ -109,7 +111,7 @@ export type Header = {
 
 All timestamps are absolute `workspace:GetServerTimeNow()` values.
 
-`Started` is still sent per player rather than broadcast, because `Role` differs per recipient. The client identifies itself by matching `Players.LocalPlayer.UserId` against `Participants`.
+`Started` is still sent per player rather than broadcast, because `Role` differs per recipient. The client identifies itself by matching `Players.LocalPlayer.UserId` against `Participants`. **Harness note:** Simulated contestants (test-only, not in production) use `UserId = 0` in the Participants array. Multi-client tests must use real players only; simulated fill occurs server-side to reach minimum player count.
 
 ### 2.2 Client → server (`EventInput`)
 
@@ -131,7 +133,7 @@ No target, player, result, timer, or state field exists. The client cannot expre
 ValidateInput(payload: unknown) -> InputPayload?
 ```
 
-It returns the payload only if: it is a table; `InstanceId` is a string of length 1–`MaxInstanceIdLength`; `Action == "Choose"`; `Choice` is `"Split"` or `"Steal"`. It reads only those three keys by name and never iterates the table. It returns `nil` for everything else and never throws.
+It returns a new validated payload if and only if: the input is a table; `InstanceId` is a string of length 1–`MaxInstanceIdLength`; `Action == "Choose"`; `Choice` is `"Split"` or `"Steal"`. The function reads only those three keys by name and never iterates the table. Any extra fields in the input are silently stripped from the returned payload (if valid). It returns `nil` if any known field is invalid or missing, and never throws.
 
 Server → client payloads are **not** validated on the client. The server is trusted; adding a client-side gate would only create a second place for the shape to drift.
 
@@ -179,7 +181,8 @@ Backed by a private `_playerById: { [string]: Player }` added to the sealed `Ser
 ```
 export type Scope = {
     InstanceId: string,
-    IsCancelled: () -> boolean,
+    IsCancelled: () -> boolean,  -- gates INBOUND dispatch (ladder step 3)
+    IsActive: () -> boolean,     -- gates OUTBOUND SendTo/Broadcast; true until ReleaseScope
     ResolveParticipant: (player: Player) -> string?,
     IsEligible: (participantId: string) -> boolean,
     Handler: (participantId: string, payload: EventProtocol.InputPayload) -> (),
@@ -195,6 +198,15 @@ function EventNetService.Broadcast(self: Service, players: { Player }, payload: 
 **`EventNetService` requires neither `PlayerStateService` nor `RoundManager`.** Identity resolution and eligibility arrive through the scope as functions. This is not stylistic — see 6.1.
 
 At most one scope is registered at a time. `RegisterScope` while another is active is a programming error and should assert.
+
+**Which predicate each path reads** (plan §4.2 carries the rationale):
+
+| Path | Reads | Behaviour when true |
+| --- | --- | --- |
+| `OnServerEvent` → validation ladder step 3 | `scope.IsCancelled()` | reject the submission silently |
+| `SendTo` / `Broadcast` | `scope.IsActive()` | send; when false, no-op |
+
+Never substitute one for the other. Gating outbound on `IsCancelled()` would make `Ended` undeliverable on every cancellation path; gating inbound on `IsActive()` would accept a contestant's choice after the event was cancelled.
 
 ### 3.5 `EventContext` — five additions
 
@@ -220,7 +232,7 @@ export type EventContext = {
 }
 ```
 
-`Net.Broadcast` sends to every in-match player. `Net.SendTo` and `Net.Broadcast` are no-ops after cancellation. `OnInput` may be called once per event instance.
+`Net.Broadcast` sends to every in-match player. `Net.SendTo` and `Net.Broadcast` no-op once the scope is **inactive**, which means `ReleaseScope` has run — **not** merely that the token was cancelled. `Cleanup` therefore still reaches clients, which is how `Ended` is delivered on a cancelled event (§3.4, plan §4.2). `OnInput` may be called once per event instance, and its dispatch stops as soon as the token is cancelled.
 
 ### 3.6 `RoundManager` — exact changes
 
@@ -240,18 +252,28 @@ The sealed `Manager` type gains `_net: EventNetService.Service` and `_nextInstan
 
 `EventToken` gains `InstanceId: string`.
 
-In `_runEvent`, the instance id is generated and the scope registered **before** `token.Context` is handed to the event. In `_cleanup`, `ReleaseScope(token.InstanceId)` runs alongside the existing worker cancellation, before `Cleanup` is invoked.
+In `_runEvent`, **before** `token.Context` is handed to the event:
+1. Generate the instance id.
+2. Create and register a scope object with identity (`ResolveParticipant`) and eligibility callbacks (manager's base check: `InMatch` and `Alive`/`Revived`).
+3. The scope object is registered but has no handler yet.
 
-In `_makeContext`, `Net.OnInput(handler, isEligible)` composes the scope:
+In `_makeContext`, when the event calls `context.Net.OnInput(handler, isEligible)` during Start:
+- Bind the event's handler to the scope (wrapping it in `immediate()`).
+- Merge the event's `isEligible` predicate with the manager's base eligibility check.
+- The scope is now **active** and ready to validate input.
 
-- `IsCancelled` — the existing local `cancelled()`
-- `ResolveParticipant` — `self._players:GetIdForPlayer`
-- `IsEligible` — the conjunction of the manager's own check (`InMatch` and `Alive`/`Revived`) and the event-supplied predicate
-- `Handler` — the event's handler **wrapped in `RoundManager`'s local `immediate()`**
+In `_cleanup`, the existing Milestone 1 sequence is **extended, not rewritten**. One step is added; nothing is removed or reordered:
+
+1. `token.Cancelled = true`, then `self._active = nil` — existing M1 behaviour. Inbound dispatch stops here (`IsCancelled()` is now true).
+2. `task.cancel(worker)` when the worker is not already dead, **keeping M1's `pcall` wrapper and its `cancellationError` capture**. This step is load-bearing: it is what actually stops a live worker, and its error is folded into the value `_cleanup` returns. Do not drop it, do not move it after `Cleanup`, and do not let step 1's flag stand in for it.
+3. `event:Cleanup(context)` inside the existing `pcall(immediate, ...)` — existing M1 behaviour. The scope is still **active** here (`IsActive() == true`), so `Cleanup` may broadcast `Ended`.
+4. **New:** `ReleaseScope(token.InstanceId)` — scope becomes **inactive** (`IsActive() == false`). Outbound calls no-op from this point.
+
+The return value keeps M1's semantics exactly: the `Cleanup` error when one occurred, otherwise the `cancellationError` from step 2, otherwise `nil`. `ReleaseScope` must not be able to mask either — release the scope so it runs regardless of how steps 2 and 3 resolved, without changing what is returned.
 
 `immediate()` stays file-local. It is not exported and must not be duplicated.
 
-Only one call site needs updating for the new parameter: `StudioTestHarness.luau`'s `start()` helper.
+Two call sites need updating for the new parameter: `StudioTestHarness.luau`'s `fixture()` function and `init.server.luau`'s server bootstrap.
 
 ### 3.7 Construction
 
@@ -339,11 +361,11 @@ Fixtures need one shared helper beyond the existing ones: a way to submit a choi
 | 16 | `SplitOrStealDuplicate` | A submits `Split` | A submits `Steal` | Second submission rejected; A's recorded choice stays `Split` (D-8) |
 | 17 | `SplitOrStealIneligible` | — | Submit as a non-selected contestant, an eliminated contestant, and a lobby-waiting participant | All three rejected; no choice recorded |
 | 18 | `SplitOrStealWindowGuards` | — | Submit during Announce, during Suspense, and during Reveal | All three rejected |
-| 19 | `SplitOrStealCancellation` | Stop the manager mid-decision | — | Zero eliminations; `Cleanup` called exactly once; scope released; no `Revealed` broadcast |
+| 19 | `SplitOrStealCancellation` | Stop the manager mid-decision | — | Zero eliminations; `Cleanup` called exactly once; no `Revealed` broadcast; **`Ended` *is* broadcast** even though the token is cancelled (proves outbound survives to `ReleaseScope`); a submission arriving after cancellation is rejected (proves inbound stops at `IsCancelled()`); scope released afterwards |
 | 20 | `SplitOrStealCleanupIdempotent` | — | Call `Cleanup` twice | Second call is a no-op; no double broadcast; no error |
 | 21 | `SplitOrStealTimeoutBudget` | — | Inspect config | `TimeoutSeconds` exceeds `Announce + Decision + Suspense + Reveal` in **both** profiles, and equals the component sum |
 | 22 | `SplitOrStealProfileIsolation` | Registry built without the harness flag | Inspect | `TestProfile == false`; production D-6 timings selected; the accelerated profile is unreachable |
-| 23 | `EventNetValidation` | — | Feed `nil`, a string, a number, `{}`, missing `Choice`, `Choice = "split"` (wrong case), `Choice = 1`, an oversized `InstanceId`, and a table with an Instance in a field | All rejected; no error raised; a valid submission still works afterwards |
+| 23 | `EventNetValidation` | — | **(a) Reject cases:** feed `nil`, a string, a number, `{}`, missing `Choice`, `Choice = "split"` (wrong case), `Choice = 1`, an oversized `InstanceId`, and an Instance **in a known field** (e.g. `Choice = <Instance>`). **(b) Strip cases:** feed otherwise-valid payloads carrying unknown extras — `Target = <userId>`, `Outcome = "Win"`, `Evil = <Instance>` | (a) All rejected — `ValidateInput` returns `nil`; no error raised. (b) All **accepted** as that participant's own valid choice; the returned table contains exactly `InstanceId`, `Action`, `Choice` and is **not** the client's table; the extras are absent and never reach event logic. In both cases a subsequent ordinary submission still works |
 | 24 | `EventNetRateLimit` | — | Burst well past `MaxInputsPerSecond` | Excess dropped; connection survives; a later legitimate submission succeeds |
 | 25 | `EventNetScopeIsolation` | Two fixtures in sequence, one shared net service | Submit against fixture 1's id after fixture 2 starts | Rejected; fixture 2 unaffected; exactly one `OnServerEvent` connection exists |
 
