@@ -208,7 +208,7 @@ At most one scope is registered at a time. `RegisterScope` while another is acti
 
 Never substitute one for the other. Gating outbound on `IsCancelled()` would make `Ended` undeliverable on every cancellation path; gating inbound on `IsActive()` would accept a contestant's choice after the event was cancelled.
 
-### 3.5 `EventContext` — five additions
+### 3.5 `EventContext` — six additions
 
 ```
 export type EventContext = {
@@ -222,6 +222,7 @@ export type EventContext = {
 
     Random: Random,
     TestProfile: boolean,
+    GetInMatchIds: () -> { string },
     GetPlayer: (id: string) -> Player?,
     GetParticipantId: (player: Player) -> string?,
     Net: {
@@ -233,6 +234,8 @@ export type EventContext = {
 ```
 
 `Net.Broadcast` sends to every in-match player. `Net.SendTo` and `Net.Broadcast` no-op once the scope is **inactive**, which means `ReleaseScope` has run — **not** merely that the token was cancelled. `Cleanup` therefore still reaches clients, which is how `Ended` is delivered on a cancelled event (§3.4, plan §4.2). `OnInput` may be called once per event instance, and its dispatch stops as soon as the token is cancelled.
+
+`GetInMatchIds` returns sorted in-match participant ids regardless of state — alive, eliminated and spectating — and returns `{}` once the token is cancelled, mirroring `GetAliveIds`. It exists because `Started` is recipient-specific and `Broadcast` cannot deliver it. It exposes ids only; `GetPlayer` remains the sole controlled route to a `Player`.
 
 ### 3.6 `RoundManager` — exact changes
 
@@ -261,6 +264,8 @@ In `_makeContext`, when the event calls `context.Net.OnInput(handler, isEligible
 - Bind the event's handler to the scope (wrapping it in `immediate()`).
 - Merge the event's `isEligible` predicate with the manager's base eligibility check.
 - The scope is now **active** and ready to validate input.
+
+`_makeContext` also exposes `GetInMatchIds` as `if cancelled() then {} else self._players:GetInMatchIds()`, matching how it already guards `GetAliveIds`.
 
 In `_cleanup`, the existing Milestone 1 sequence is **extended, not rewritten**. One step is added; nothing is removed or reordered:
 
@@ -345,9 +350,9 @@ Fixtures need one shared helper beyond the existing ones: a way to submit a choi
 | --- | --- | --- | --- | --- |
 | 1 | `SplitOrStealSelection` | Register the event, seeded `Random` | Run one round | Exactly 2 ids selected; both distinct; both in `GetAliveIds()` at selection time; identical selection across two runs with the same seed |
 | 2 | `SplitOrStealSplitSplit` | Both participants submit `Split` | Resolve | `Outcome == "Resolved"`; `EliminatedUserIds` empty; both still `Alive` |
-| 3 | `SplitOrStealSplitSteal` | A `Split`, B `Steal` | Resolve | A eliminated, B alive; `EliminatedUserIds` = {A}; A's `EliminationReason` is the split-against-steal string |
+| 3 | `SplitOrStealSplitSteal` | A `Split`, B `Steal` | Resolve | A eliminated, B alive; `EliminatedUserIds` = {A}; A's `EliminationReason` equals the split-against-steal string **read from `EventCopy`**, never a literal repeated in the test |
 | 4 | `SplitOrStealStealSplit` | A `Steal`, B `Split` | Resolve | Mirror of 3 — proves the truth table is not order-dependent |
-| 5 | `SplitOrStealStealSteal` | Both `Steal` | Resolve | Both eliminated; both reasons are the mutual-steal string |
+| 5 | `SplitOrStealStealSteal` | Both `Steal` | Resolve | Both eliminated; both reasons equal the mutual-steal string **read from `EventCopy`**, never a literal repeated in the test |
 | 6 | `SplitOrStealTimeout` | Neither submits. **Single match, one round** | Let the decision window expire | Both treated as `Split`; nobody eliminated; no abort; round completes |
 | 7 | `SplitOrStealOneSilent` | A submits `Steal`, B never submits | Let the window expire | B defaults to `Split` and is eliminated; A survives |
 | 8 | `SplitOrStealEarlyResolve` | Both submit immediately | Measure | Suspense begins before `DecisionDeadline`; total round time is well under the full window |
@@ -368,6 +373,7 @@ Fixtures need one shared helper beyond the existing ones: a way to submit a choi
 | 23 | `EventNetValidation` | — | **(a) Reject cases:** feed `nil`, a string, a number, `{}`, missing `Choice`, `Choice = "split"` (wrong case), `Choice = 1`, an oversized `InstanceId`, and an Instance **in a known field** (e.g. `Choice = <Instance>`). **(b) Strip cases:** feed otherwise-valid payloads carrying unknown extras — `Target = <userId>`, `Outcome = "Win"`, `Evil = <Instance>` | (a) All rejected — `ValidateInput` returns `nil`; no error raised. (b) All **accepted** as that participant's own valid choice; the returned table contains exactly `InstanceId`, `Action`, `Choice` and is **not** the client's table; the extras are absent and never reach event logic. In both cases a subsequent ordinary submission still works |
 | 24 | `EventNetRateLimit` | — | Burst well past `MaxInputsPerSecond` | Excess dropped; connection survives; a later legitimate submission succeeds |
 | 25 | `EventNetScopeIsolation` | Two fixtures in sequence, one shared net service | Submit against fixture 1's id after fixture 2 starts | Rejected; fixture 2 unaffected; exactly one `OnServerEvent` connection exists |
+| 26 | `SplitOrStealStartedAudience` | Capture outbound state with the existing `withCapturedState` helper | Run one round, then repeat with the real player eliminated and `Spectating` | The real Studio player receives exactly one `Started`: `Role == "Participant"` when selected, `Role == "Observer"` when not, and it still arrives while `Spectating` — proving the audience comes from `GetInMatchIds`, not `GetAliveIds`. Simulated contestants have no `Player`, so `SendTo` skips them; full fan-out across several real clients stays with plan §9 item 4 |
 
 All 26 existing Milestone 1 scenarios must pass unchanged after every step.
 
@@ -410,10 +416,11 @@ This is a real consequence of the approved scope, not a defect to fix in Milesto
 
 ### 6.5 Implementation-order refinement
 
-The plan's order stands. Two notes:
+The plan's order stands apart from one swap. Three notes:
 
 - Step 1 must now also pick nothing — all config values are fixed in section 1 of this document.
-- Step 5 (`EventCopy`) becomes transcription from section 4 rather than authoring. The lore review has already happened.
+- `EventCopy` becomes transcription from section 4 rather than authoring. The lore review has already happened.
+- **Steps 4 and 5 are swapped: `EventCopy` is transcribed first, then `SplitOrSteal` consumes it.** `Started.MartyLine` and the `context.Eliminate` reasons are required by the `SplitOrSteal` module, and plan §6.1 forbids any player-facing literal inside it, so the event cannot be written first without duplicating canonical strings. Step 4 transcribes the whole of section 4 rather than a server-only subset: tracing section 2.1, the only server-delivered string is `Started.MartyLine` — `Revealed` carries no wording — so a subset would be three strings out of roughly fifteen, and would mean writing and reviewing the file twice.
 
 ---
 

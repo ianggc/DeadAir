@@ -353,17 +353,20 @@ Eliminated contestants are `Spectating` and remain `InMatch`, so they receive th
 
 Each change is justified by a concrete Split or Steal requirement. Nothing else is touched.
 
-### `EventContext` — five additions
+### `EventContext` — six additions
 
 | Addition | Why it is required |
 | --- | --- |
 | `Random: Random` | The event must select two contestants at random. Handing it the manager's seeded instance is the only way harness selection is reproducible. Events currently have no random source at all. |
+| `GetInMatchIds() -> { string }` | `Started` is recipient-specific because `Role` differs per player, so `Broadcast` cannot deliver it. The event must address every in-match contestant individually, including the eliminated/spectating observers of §6 and D-4, and `GetAliveIds` excludes them. Returns participant ids only; `GetPlayer` remains the controlled lookup when a `Player` is needed. |
 | `GetPlayer(id) -> Player?` | Needed to send to a participant. Returns `nil` for simulated or disconnected participants. |
 | `GetParticipantId(player) -> string?` | Needed by the net validator to resolve the authenticated sender. Never reads a client-supplied id. |
 | `Net: { SendTo, Broadcast, OnInput }` | The event has no way to reach a client today. Scoping this through the context rather than requiring a service directly lets the manager auto-stamp the instance token, no-op every outbound call once the scope is released, and release the handler in `_cleanup` — which is exactly what makes the lifecycle safe. `OnInput` wraps the handler in `RoundManager`'s local `immediate()` before registering it with the net service. |
 | `TestProfile: boolean` | Lets an event choose accelerated harness timings without a second definition. Set by `RoundManager.new` from `registry:IsStudioHarness()`, which already requires both `RunService:IsStudio()` and `Config.Debug.EnableStudioHarness`. Required by 5.2; mirrors how the manager already picks `_countdownSeconds` and `_stageSeconds`. |
 
 `Random`, `GetPlayer`, `GetParticipantId`, and `Net` are scope-aware, and the two directions part ways at cancellation (§4.2). On cancellation, `OnInput` dispatch stops immediately, matching the existing behaviour where `GetAliveIds` returns `{}`. Outbound `SendTo` and `Broadcast` keep working until `ReleaseScope` runs after `Cleanup`, so a cancelled event can still deliver `Ended`. `TestProfile` is a constant for the lifetime of the manager.
+
+`GetInMatchIds` is scope-aware in the same way as `GetAliveIds`: it returns `{}` once the token is cancelled. `Net.Broadcast` derives its audience inside the manager gated on `IsActive()`, so `Ended` still reaches clients during `Cleanup`.
 
 ### `PlayerStateService` — two additions
 
@@ -472,10 +475,10 @@ Each step is independently reviewable and ends with the three static checks.
    *Checkpoint: all 26 existing harness scenarios still pass unchanged.*
 3. **`EventNetService`, `EventContext` extension, `RoundManager` wiring.** Validation steps 1–6 in the net service; `immediate()` wrapping stays in `_makeContext`; the service is constructed once per server and once at harness module scope; `TestProfile` and `Random` on the context; scope registration, rate limiting, `_cleanup` release.
    *Checkpoint: `EventNetValidation` and `EventNetRateLimit` pass; all 26 existing scenarios still pass; no duplicate `immediate()` exists in the tree.*
-4. **`SplitOrSteal` server module.** Full five-phase lifecycle, profile-driven timings, no client yet.
+4. **`EventCopy` module.** Transcribe every Milestone 2 player-facing string from build spec §4 into `src/shared/Copy/EventCopy.luau`, against `docs/LORE_BIBLE.md` §16 and the constraints in 6.1. No consumer yet. This precedes `SplitOrSteal` because `Started.MartyLine` and the `context.Eliminate` reasons are required by that module, and 6.1 forbids any player-facing literal inside it.
+   *Checkpoint: static checks pass; the file matches build spec §4 exactly; no player-facing literal exists anywhere else in `src/`.*
+5. **`SplitOrSteal` server module.** Full five-phase lifecycle, profile-driven timings, consuming `EventCopy` for the Marty announce line and the elimination reasons. No client yet.
    *Checkpoint: all Split or Steal harness scenarios pass inside `ScenarioTimeoutSeconds`, including `SplitOrStealProfileIsolation`; `DebugEvent` and the full Milestone 1 suite unaffected.*
-5. **`EventCopy` module.** Every Milestone 2 player-facing string, authored against `docs/LORE_BIBLE.md` §16 and the constraints in 6.1. Wire the server-side strings (Marty's announce line, elimination reasons, reveal and forfeit wording) into `SplitOrSteal`.
-   *Checkpoint: lore review of the whole file in one pass; no player-facing literal remains anywhere else in `src/`.*
 6. **Client router, `EventUi`, `SplitOrStealClient`,** consuming `EventCopy`.
    *Checkpoint: static checks pass; single-client Studio Play shows the UI appear and tear down.*
 7. **Register in `init.server.luau`.** First real end-to-end path.
