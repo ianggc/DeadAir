@@ -76,6 +76,26 @@ string.format("%d:%d:%d:%d", matchId, round, sequence, self._random:NextInteger(
 
 The counter is what rejects replays. The random suffix costs nothing and removes any value in guessing a future id. Never derive the id from a client value.
 
+### 1.5 Simulated participant identity
+
+The client protocol represents contestants numerically by `UserId` (2.1). Real participants use their actual `Player.UserId`. Simulated harness contestants have no `Player`, so they need a numeric identity of their own — and it must be unique, because the harness can select **two** simulated contestants in the same round whenever the real Studio player is not selected. Scenario 26 forces exactly that.
+
+**Convention: negative integers, assigned from `-1` downward.**
+
+| Property | How it holds |
+| --- | --- |
+| Collision-free among simulated contestants | Monotonic decrement; a value is never issued twice. |
+| No collision with a real `Player.UserId` | Roblox `UserId` is always ≥ 1, so the two ranges are **structurally** disjoint. This is not an estimate of how large real ids may grow. |
+| Deterministic | The fixture adds `test:01`…`test:05` in a fixed loop, so they are always `-1`…`-5`; `test:late` is always `-6`. |
+| Legal for the protocol | Ordinary Luau numbers; valid as `{ number }` values and as `{ [number]: Choice }` keys. Small negative integers are exact as doubles. |
+| Obviously test-only | A negative id in a log, a captured payload, or a client print is unmistakably synthetic. |
+
+**Assignment is sticky per participant id** for the lifetime of the `PlayerStateService` instance. `PlayerStateService` holds a private `_simulatedUserIds: { [string]: number }` and `_nextSimulatedUserId: number` (starting at `-1`); `AddSimulatedParticipant` reuses an existing entry if one exists and otherwise assigns and decrements. **Neither field is cleared by `RemoveParticipant` or `ResetMatch`.** Stickiness is required, not cosmetic: the harness removes and re-adds `test:01` inside a single scenario, and a non-sticky counter would give that id a different number the second time, so a payload captured across the boundary would disagree with itself.
+
+Derivation from the id string was rejected: parsing the numeric suffix breaks on `test:late`, which has none, and hashing yields unreadable values plus a collision argument to maintain.
+
+**Gating.** Synthetic ids are written only inside `AddSimulatedParticipant`, which already asserts `self._studioHarness and RunService:IsStudio() and Config.Debug.EnableStudioHarness`. Production constructs `PlayerStateService.new()` with no flag, so that assert fires and **no synthetic id can exist in a production server**. Synthetic ids are outbound-only and are never used for authentication (6.6).
+
 ---
 
 ## 2. Wire protocol — `src/shared/Net/EventProtocol.luau`
@@ -111,7 +131,13 @@ export type Header = {
 
 All timestamps are absolute `workspace:GetServerTimeNow()` values.
 
-`Started` is still sent per player rather than broadcast, because `Role` differs per recipient. The client identifies itself by matching `Players.LocalPlayer.UserId` against `Participants`. **Harness note:** Simulated contestants (test-only, not in production) use `UserId = 0` in the Participants array. Multi-client tests must use real players only; simulated fill occurs server-side to reach minimum player count.
+`Started` is still sent per player rather than broadcast, because `Role` differs per recipient. The client identifies itself by matching `Players.LocalPlayer.UserId` against `Participants`. **Harness note:** Simulated contestants (test-only, not in production) carry the synthetic negative `UserId` defined in 1.5 — one per simulated contestant, never shared. Multi-client tests must use real players only; simulated fill occurs server-side to reach minimum player count.
+
+**Every numeric identity in an outbound payload comes from a cached `ParticipantCard`.** `SplitOrSteal` resolves both selected contestants' cards **once, at selection**, via `context.GetCard` (3.5) and stores them on the event instance. `Started.Participants[].UserId`, the `Revealed.Choices` keys, `EliminatedUserIds`, and `AbsentUserIds` are all built from those two cached cards and are never re-resolved later.
+
+This is a correctness requirement, not an optimisation. `RemoveParticipant` deletes the participant record outright, so after a disconnect there is no card left to resolve — and the forfeit path must still name the absent contestant in `AbsentUserIds`. Resolving at selection is the only point at which both cards are guaranteed to exist.
+
+These four fields are the complete set of numeric identity in the protocol. `Header.MatchId` and `Round` are not identity; `Locked.LockedCount` is a count and must never identify a contestant; `InputPayload` carries no identity field at all (2.2).
 
 ### 2.2 Client → server (`EventInput`)
 
@@ -164,17 +190,37 @@ Declared as a **sibling** of `Shared`, because `Shared` uses `$path` and cannot 
 
 **Verified:** `rojo sourcemap` parses and builds this successfully. (File-less instances do not appear in sourcemap output; a clean exit is the confirmation.)
 
-### 3.3 `PlayerStateService` — three additions
+### 3.3 `PlayerStateService` — four additions
 
 ```
 function PlayerStateService.GetPlayer(self: Service, id: string): Player?
 function PlayerStateService.GetIdForPlayer(self: Service, player: Player): string?
 function PlayerStateService.GetInMatchIds(self: Service): { string }
+function PlayerStateService.GetCard(self: Service, id: string): EventProtocol.ParticipantCard?
 ```
 
 Backed by a private `_playerById: { [string]: Player }` added to the sealed `Service` type, populated in `AddPlayer`, cleared in `RemoveParticipant`. `GetInMatchIds` returns sorted ids where `record.InMatch` is true, regardless of state — alive, eliminated, and spectating contestants all receive event broadcasts.
 
-**`Player` must not be added to `Types.ParticipantSnapshot`.** That type is shared and is cloned into snapshots; a live Instance reference does not belong there.
+`GetCard` is the **single** conversion from a participant id to the protocol's numeric identity. It returns `nil` for an unknown id, and otherwise:
+
+```
+{ UserId = record.UserId, DisplayName = if player then player.DisplayName else record.Name }
+```
+
+where `player = self._playerById[id]`. A real contestant yields its actual `Player.UserId`; a simulated one yields the synthetic negative id from 1.5 and its `test:NN` name. **The caller never branches on `Simulated` and never sees a sentinel** — that branching was the source of the `UserId = 0` collision (6.6).
+
+Two private fields support 1.5, both added to the sealed `Service` type and both initialised in `new()`:
+
+```
+_simulatedUserIds: { [string]: number },   -- sticky; never cleared
+_nextSimulatedUserId: number,              -- starts at -1, decrements on each new id
+```
+
+`AddSimulatedParticipant` sets `record.UserId` from that map. It keeps its existing `self._studioHarness and RunService:IsStudio() and Config.Debug.EnableStudioHarness` assert, which is what makes synthetic identity unreachable in production.
+
+`Types.ParticipantSnapshot.UserId` stays `number?` and needs no change: the field already exists, and before this reconciliation it had **no readers anywhere in `src/`**, so populating it for simulated records alters no existing behaviour. It is not tightened to `number` — that would be a Milestone 1 type change with no benefit here.
+
+**`Player` must not be added to `Types.ParticipantSnapshot`.** That type is shared and is cloned into snapshots; a live Instance reference does not belong there. `GetCard` returns a plain data table and does not breach that rule.
 
 ### 3.4 `EventNetService` — public surface
 
@@ -208,7 +254,7 @@ At most one scope is registered at a time. `RegisterScope` while another is acti
 
 Never substitute one for the other. Gating outbound on `IsCancelled()` would make `Ended` undeliverable on every cancellation path; gating inbound on `IsActive()` would accept a contestant's choice after the event was cancelled.
 
-### 3.5 `EventContext` — six additions
+### 3.5 `EventContext` — seven additions
 
 ```
 export type EventContext = {
@@ -225,6 +271,7 @@ export type EventContext = {
     GetInMatchIds: () -> { string },
     GetPlayer: (id: string) -> Player?,
     GetParticipantId: (player: Player) -> string?,
+    GetCard: (id: string) -> EventProtocol.ParticipantCard?,
     Net: {
         SendTo: (id: string, payload: any) -> (),
         Broadcast: (payload: any) -> (),
@@ -236,6 +283,8 @@ export type EventContext = {
 `Net.Broadcast` sends to every in-match player. `Net.SendTo` and `Net.Broadcast` no-op once the scope is **inactive**, which means `ReleaseScope` has run — **not** merely that the token was cancelled. `Cleanup` therefore still reaches clients, which is how `Ended` is delivered on a cancelled event (§3.4, plan §4.2). `OnInput` may be called once per event instance, and its dispatch stops as soon as the token is cancelled.
 
 `GetInMatchIds` returns sorted in-match participant ids regardless of state — alive, eliminated and spectating — and returns `{}` once the token is cancelled, mirroring `GetAliveIds`. It exists because `Started` is recipient-specific and `Broadcast` cannot deliver it. It exposes ids only; `GetPlayer` remains the sole controlled route to a `Player`.
+
+`GetCard` is scope-aware in the same way as `GetPlayer`: it returns `nil` once the token is cancelled. It is the only route by which an event obtains a contestant's numeric identity, so no event module invents its own id conversion (1.5, 3.3). Events call it at selection and cache the result; see the caching requirement in 2.1.
 
 ### 3.6 `RoundManager` — exact changes
 
@@ -265,7 +314,7 @@ In `_makeContext`, when the event calls `context.Net.OnInput(handler, isEligible
 - Merge the event's `isEligible` predicate with the manager's base eligibility check.
 - The scope is now **active** and ready to validate input.
 
-`_makeContext` also exposes `GetInMatchIds` as `if cancelled() then {} else self._players:GetInMatchIds()`, matching how it already guards `GetAliveIds`.
+`_makeContext` also exposes `GetInMatchIds` as `if cancelled() then {} else self._players:GetInMatchIds()`, matching how it already guards `GetAliveIds`, and `GetCard` as `if cancelled() then nil else self._players:GetCard(id)`, matching how it already guards `GetPlayer`.
 
 In `_cleanup`, the existing Milestone 1 sequence is **extended, not rewritten**. One step is added; nothing is removed or reordered:
 
@@ -356,7 +405,7 @@ Fixtures need one shared helper beyond the existing ones: a way to submit a choi
 | 6 | `SplitOrStealTimeout` | Neither submits. **Single match, one round** | Let the decision window expire | Both treated as `Split`; nobody eliminated; no abort; round completes |
 | 7 | `SplitOrStealOneSilent` | A submits `Steal`, B never submits | Let the window expire | B defaults to `Split` and is eliminated; A survives |
 | 8 | `SplitOrStealEarlyResolve` | Both submit immediately | Measure | Suspense begins before `DecisionDeadline`; total round time is well under the full window |
-| 9 | `SplitOrStealDisconnect` | A submits `Steal`, then `RemoveParticipant(B)` | Resolve | `Outcome == "Forfeit"`; `EliminatedUserIds` empty; A alive; `AbsentUserIds` = {B} |
+| 9 | `SplitOrStealDisconnect` | A submits `Steal`, then `RemoveParticipant(B)` | Resolve | `Outcome == "Forfeit"`; `EliminatedUserIds` empty; A alive; `AbsentUserIds` = {B's `UserId` **from the card cached at selection**} — B's record no longer exists by this point, so a late `GetCard` would return `nil` |
 | 10 | `SplitOrStealDisconnectHonoursNothing` | A submits `Split`, B submits `Steal`, then remove B | Resolve | A survives despite having split against a steal; `Revealed.Choices` is `nil` — D-2 means B's locked choice is neither honoured nor shown |
 | 11 | `SplitOrStealDisconnectDuringSuspense` | Both submit, then remove A during the suspense window | Resolve | Outcome downgrades to `Forfeit`; the revealed outcome matches what is applied |
 | 12 | `SplitOrStealBothDisconnect` | Remove both mid-decision | Resolve | `Outcome == "NoContest"`; no eliminations; clean end |
@@ -374,8 +423,10 @@ Fixtures need one shared helper beyond the existing ones: a way to submit a choi
 | 24 | `EventNetRateLimit` | — | Burst well past `MaxInputsPerSecond` | Excess dropped; connection survives; a later legitimate submission succeeds |
 | 25 | `EventNetScopeIsolation` | Two fixtures in sequence, one shared net service | Submit against fixture 1's id after fixture 2 starts | Rejected; fixture 2 unaffected; exactly one `OnServerEvent` connection exists |
 | 26 | `SplitOrStealStartedAudience` | Capture outbound state with the existing `withCapturedState` helper | Run one round, then repeat with the real player eliminated and `Spectating` | The real Studio player receives exactly one `Started`: `Role == "Participant"` when selected, `Role == "Observer"` when not, and it still arrives while `Spectating` — proving the audience comes from `GetInMatchIds`, not `GetAliveIds`. Simulated contestants have no `Player`, so `SendTo` skips them; full fan-out across several real clients stays with plan §9 item 4 |
+| 27 | `HarnessSyntheticIdentity` | A fixture only — no event, no manager | Inspect the roster, then `RemoveParticipant("test:01")` and `AddSimulatedParticipant("test:01")` | The five simulated contestants hold five **distinct negative** `UserId`s; none equals the real player's `UserId`; the real player's record holds its actual `Player.UserId`; the re-added `test:01` holds the **same** synthetic id as before removal; `GetCard` returns `{ UserId, DisplayName }` for both a real and a simulated participant and `nil` for an unknown id |
+| 28 | `SplitOrStealSimulatedPairIdentity` | `withCapturedState`; eliminate the real player **before** the event so selection must pick two simulated contestants, leaving the real player as the `Spectating` observer that receives the payloads | Three sub-cases: (a) one `Split`, one `Steal`; (b) both `Steal`; (c) both removed mid-decision | (a) `Choices` has **exactly two entries under distinct negative keys**, each mapped to that contestant's own choice, and `EliminatedUserIds` is exactly the splitter's synthetic id. (b) `EliminatedUserIds` holds **two distinct** synthetic ids. (c) `AbsentUserIds` holds **two distinct** synthetic ids — which also proves the cards were cached at selection, since neither record still exists. Throughout, `Started.Participants` carries two distinct negative `UserId`s |
 
-All 26 existing Milestone 1 scenarios must pass unchanged after every step.
+All 26 existing Milestone 1 scenarios must pass unchanged after every step. That 26 is the Milestone 1 suite size and is unrelated to the 28 rows in the table above.
 
 ### 5.1 Multi-client checks that cannot be harness-covered
 
@@ -421,6 +472,20 @@ The plan's order stands apart from one swap. Three notes:
 - Step 1 must now also pick nothing — all config values are fixed in section 1 of this document.
 - `EventCopy` becomes transcription from section 4 rather than authoring. The lore review has already happened.
 - **Steps 4 and 5 are swapped: `EventCopy` is transcribed first, then `SplitOrSteal` consumes it.** `Started.MartyLine` and the `context.Eliminate` reasons are required by the `SplitOrSteal` module, and plan §6.1 forbids any player-facing literal inside it, so the event cannot be written first without duplicating canonical strings. Step 4 transcribes the whole of section 4 rather than a server-only subset: tracing section 2.1, the only server-delivered string is `Started.MartyLine` — `Revealed` carries no wording — so a subset would be three strings out of roughly fifteen, and would mean writing and reviewing the file twice.
+
+### 6.6 Simulated contestants cannot share `UserId = 0`
+
+**The defect.** This document previously assigned every simulated contestant `UserId = 0` in `Started.Participants`. That is unusable. `Revealed.Choices` is keyed by `UserId`, and the harness can select **two** simulated contestants in one round — necessarily so whenever the real Studio player is not selected, which scenario 26 deliberately forces. `test:01 = Split` and `test:02 = Steal` would both write `Choices[0]`, and one would silently overwrite the other. `EliminatedUserIds` collapses the same way on a mutual steal, and `AbsentUserIds` on a double disconnect.
+
+`0` is also a poor sentinel independently of the collision: it sits in the same non-negative range as real ids, so it reads as a plausible value rather than an obvious placeholder.
+
+**The correction.** 1.5 defines sticky negative synthetic ids stored on the participant record; 3.3 adds `GetCard` as the single conversion from participant id to numeric identity; 2.1 requires `SplitOrSteal` to cache both cards at selection. `UserId = 0` no longer appears anywhere in this document.
+
+**Why it is stored on the record rather than derived by the harness.** `Types.ParticipantSnapshot.UserId` already exists as `number?` and, before this correction, had no readers anywhere in `src/` — so populating it for simulated records changes no existing behaviour, and it gives all four affected payload fields exactly one place to read from. Deriving the value in the harness would leave the event module converting ids itself in four places, which is how the collision arose.
+
+**What is explicitly unchanged.** Production authentication and identity are untouched. `AddPlayer`, `GetPlayer`, `GetIdForPlayer`, and `_playerById` keep their current behaviour; `EventNetService` still resolves a sender from the authenticated `Player` argument of `OnServerEvent`; and `ValidateInput` still reads only `InstanceId`, `Action`, and `Choice`, so **a client cannot express a `UserId` at all**, synthetic or real. Synthetic ids are outbound-only, are never authenticated against, and are unreachable in a production server (1.5).
+
+**One item left open, and it predates this correction.** `Revealed.Choices` is the only field in the protocol that uses numbers as table **keys**. Roblox's remote-argument documentation warns against mixing numeric and string keys and says non-string indices "such as an Instance, userdata, or function" are coerced to strings, but it does not state whether plain number keys survive the round trip with their type intact. This is not caused by synthetic ids — `{ [1234567] = "Split" }` raises the identical question — and it does not affect `AbsentUserIds` or `EliminatedUserIds`, which are plain arrays whose values happen to be numbers. Settle it empirically in step 6, when a real client first exists, by printing the received key type. If number keys do not survive, the minimal fix is to make `Choices` a two-element array positionally aligned with the already-ordered `Started.Participants`; that change is **not** approved now and would need Ian's sign-off, because it alters the approved representation.
 
 ---
 

@@ -353,7 +353,7 @@ Eliminated contestants are `Spectating` and remain `InMatch`, so they receive th
 
 Each change is justified by a concrete Split or Steal requirement. Nothing else is touched.
 
-### `EventContext` — six additions
+### `EventContext` — seven additions
 
 | Addition | Why it is required |
 | --- | --- |
@@ -361,16 +361,21 @@ Each change is justified by a concrete Split or Steal requirement. Nothing else 
 | `GetInMatchIds() -> { string }` | `Started` is recipient-specific because `Role` differs per player, so `Broadcast` cannot deliver it. The event must address every in-match contestant individually, including the eliminated/spectating observers of §6 and D-4, and `GetAliveIds` excludes them. Returns participant ids only; `GetPlayer` remains the controlled lookup when a `Player` is needed. |
 | `GetPlayer(id) -> Player?` | Needed to send to a participant. Returns `nil` for simulated or disconnected participants. |
 | `GetParticipantId(player) -> string?` | Needed by the net validator to resolve the authenticated sender. Never reads a client-supplied id. |
+| `GetCard(id) -> ParticipantCard?` | The protocol identifies contestants numerically, and the event has no other way to turn a participant id into a `UserId`/`DisplayName` pair. Making this the single conversion is what keeps `Started.Participants`, the `Revealed.Choices` keys, `EliminatedUserIds`, and `AbsentUserIds` consistent — and is what removed the simulated-contestant id collision (build spec §6.6). |
 | `Net: { SendTo, Broadcast, OnInput }` | The event has no way to reach a client today. Scoping this through the context rather than requiring a service directly lets the manager auto-stamp the instance token, no-op every outbound call once the scope is released, and release the handler in `_cleanup` — which is exactly what makes the lifecycle safe. `OnInput` wraps the handler in `RoundManager`'s local `immediate()` before registering it with the net service. |
 | `TestProfile: boolean` | Lets an event choose accelerated harness timings without a second definition. Set by `RoundManager.new` from `registry:IsStudioHarness()`, which already requires both `RunService:IsStudio()` and `Config.Debug.EnableStudioHarness`. Required by 5.2; mirrors how the manager already picks `_countdownSeconds` and `_stageSeconds`. |
 
 `Random`, `GetPlayer`, `GetParticipantId`, and `Net` are scope-aware, and the two directions part ways at cancellation (§4.2). On cancellation, `OnInput` dispatch stops immediately, matching the existing behaviour where `GetAliveIds` returns `{}`. Outbound `SendTo` and `Broadcast` keep working until `ReleaseScope` runs after `Cleanup`, so a cancelled event can still deliver `Ended`. `TestProfile` is a constant for the lifetime of the manager.
 
-`GetInMatchIds` is scope-aware in the same way as `GetAliveIds`: it returns `{}` once the token is cancelled. `Net.Broadcast` derives its audience inside the manager gated on `IsActive()`, so `Ended` still reaches clients during `Cleanup`.
+`GetInMatchIds` is scope-aware in the same way as `GetAliveIds`: it returns `{}` once the token is cancelled. `Net.Broadcast` derives its audience inside the manager gated on `IsActive()`, so `Ended` still reaches clients during `Cleanup`. `GetCard` is scope-aware like `GetPlayer` and returns `nil` once cancelled.
 
-### `PlayerStateService` — two additions
+**Cards are resolved once, at selection.** `SplitOrSteal` calls `GetCard` for both selected contestants when it picks them and caches the two results on the event instance; every later numeric reference reads from that cache. This is required for correctness, not speed: `RemoveParticipant` deletes the record, so a disconnected contestant has no card left to resolve — yet the forfeit path must still name them in `AbsentUserIds`. See build spec §2.1.
 
-A private `_playerById` map, populated in `AddPlayer` and cleared in `RemoveParticipant`, exposed as `GetPlayer(id)` and `GetIdForPlayer(player)`; plus `GetInMatchIds()` for the broadcast audience.
+### `PlayerStateService` — three additions
+
+A private `_playerById` map, populated in `AddPlayer` and cleared in `RemoveParticipant`, exposed as `GetPlayer(id)` and `GetIdForPlayer(player)`; plus `GetInMatchIds()` for the broadcast audience; plus `GetCard(id)` as the single participant-id-to-`ParticipantCard` conversion.
+
+Simulated contestants have no `Player` and so need a numeric identity of their own. They receive **sticky negative synthetic `UserId`s assigned from `-1` downward**, stored on the participant record and written only inside the already Studio-harness-gated `AddSimulatedParticipant`. Real participants keep their actual `Player.UserId`, and production authentication is untouched. Build spec §1.5 fixes the convention; §6.6 records why the previous `UserId = 0` rule was defective.
 
 **The `Player` instance must not be added to `ParticipantSnapshot`.** That type is shared and is cloned into snapshots; a live Instance reference does not belong there.
 
@@ -428,8 +433,12 @@ New scenarios:
 - `EventNetRateLimit` — a burst beyond the budget is dropped, the connection survives, and a later legitimate submission still works.
 - `SplitOrStealTimeoutBudget` — asserts `TimeoutSeconds > Announce + Decision + Suspense + Reveal` for both the production and the debug profile.
 - `SplitOrStealProfileIsolation` — a registry constructed without the harness flag reports `TestProfile = false` and yields the production D-6 timings; the accelerated profile is unreachable outside the harness.
+- `EventNetScopeIsolation` — a submission against a previous fixture's instance id is rejected after a second fixture starts, the second fixture is unaffected, and exactly one `OnServerEvent` connection exists.
+- `SplitOrStealStartedAudience` — the real Studio player receives exactly one `Started`, with `Role == "Participant"` when selected and `Role == "Observer"` when not, and still receives it while `Spectating` — proving the audience comes from `GetInMatchIds`, not `GetAliveIds`.
+- `HarnessSyntheticIdentity` — the five simulated contestants hold five distinct negative `UserId`s, none equal to the real player's; the real player keeps its actual `Player.UserId`; a removed and re-added `test:01` keeps the same synthetic id; `GetCard` returns a well-formed card for a real and a simulated participant and `nil` for an unknown id.
+- `SplitOrStealSimulatedPairIdentity` — with the real player eliminated so that two simulated contestants must be selected, `Choices` carries two distinct negative keys with each contestant's own choice, a mutual steal yields two distinct `EliminatedUserIds`, and a double disconnect yields two distinct `AbsentUserIds` — the last of which also proves the cards were cached at selection.
 
-All 26 existing Milestone 1 scenarios must continue to pass unchanged.
+All 26 existing Milestone 1 scenarios must continue to pass unchanged. Build spec §5 is authoritative for the exact assertions; this list is the summary.
 
 Scenarios run on the accelerated profile from 5.2. Every scenario, including two-match ones, must finish inside `Config.Debug.ScenarioTimeoutSeconds` without raising that value, and the measured full-suite runtime is recorded in `PROJECT_STATUS.md`.
 
@@ -477,8 +486,12 @@ Each step is independently reviewable and ends with the three static checks.
    *Checkpoint: `EventNetValidation` and `EventNetRateLimit` pass; all 26 existing scenarios still pass; no duplicate `immediate()` exists in the tree.*
 4. **`EventCopy` module.** Transcribe every Milestone 2 player-facing string from build spec §4 into `src/shared/Copy/EventCopy.luau`, against `docs/LORE_BIBLE.md` §16 and the constraints in 6.1. No consumer yet. This precedes `SplitOrSteal` because `Started.MartyLine` and the `context.Eliminate` reasons are required by that module, and 6.1 forbids any player-facing literal inside it.
    *Checkpoint: static checks pass; the file matches build spec §4 exactly; no player-facing literal exists anywhere else in `src/`.*
-5. **`SplitOrSteal` server module.** Full five-phase lifecycle, profile-driven timings, consuming `EventCopy` for the Marty announce line and the elimination reasons. No client yet.
-   *Checkpoint: all Split or Steal harness scenarios pass inside `ScenarioTimeoutSeconds`, including `SplitOrStealProfileIsolation`; `DebugEvent` and the full Milestone 1 suite unaffected.*
+5. **`SplitOrSteal` server module, plus the identity wiring it depends on.** Full five-phase lifecycle, profile-driven timings, consuming `EventCopy` for the Marty announce line and the elimination reasons. No client yet. This step also owns three pieces of context wiring that step 3 was committed without, because the event is their first consumer:
+   - `EventContext.GetInMatchIds` — declared in build spec §3.5 and §3.6 and in section 7 above, but absent from `EventTypes.luau` and `RoundManager._makeContext`. `SplitOrStealStartedAudience` depends on it.
+   - `PlayerStateService.GetCard` and the sticky synthetic-id fields of build spec §1.5 and §3.3, exposed as `EventContext.GetCard`.
+   - The selection-time card caching required by build spec §2.1.
+
+   *Checkpoint: all Split or Steal harness scenarios pass inside `ScenarioTimeoutSeconds`, including `SplitOrStealProfileIsolation`, `SplitOrStealStartedAudience`, `HarnessSyntheticIdentity`, and `SplitOrStealSimulatedPairIdentity`; `DebugEvent` and the full Milestone 1 suite unaffected.*
 6. **Client router, `EventUi`, `SplitOrStealClient`,** consuming `EventCopy`.
    *Checkpoint: static checks pass; single-client Studio Play shows the UI appear and tear down.*
 7. **Register in `init.server.luau`.** First real end-to-end path.
