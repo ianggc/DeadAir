@@ -1248,6 +1248,17 @@ local function stateMessage(sent: { SentState }, kind: string): any?
 	return nil
 end
 
+-- Choices is an array of { UserId, Choice } records, so identity is read from the record
+-- rather than a table key: RemoteEvent coerces every key to a string.
+local function choiceFor(reveal: any, userId: number): string?
+	for _, record in reveal.Choices do
+		if record.UserId == userId then
+			return record.Choice
+		end
+	end
+	return nil
+end
+
 local function splitObserver(value: Fixture)
 	assert(value.Players:Eliminate(value.RealId, "Harness observer"))
 	assert(value.Players:SetSpectating(value.RealId))
@@ -1435,7 +1446,7 @@ function scenarios.SplitOrStealTimeout()
 		"Timeout did not default to Split"
 	)
 	for _, card in round.Event._cards do
-		assert(reveal.Choices[card.UserId] == "Split", "Missing default choice")
+		assert(choiceFor(reveal, card.UserId) == "Split", "Missing default choice")
 	end
 end
 
@@ -1511,9 +1522,12 @@ function scenarios.SplitOrStealSimulatedPairIdentity()
 	)
 	assert(
 		reveal
-			and reveal.Choices[split.Event._cards[1].UserId] == "Split"
-			and reveal.Choices[split.Event._cards[2].UserId] == "Steal",
-		"Choice keys overlap"
+			and #reveal.Choices == 2
+			and typeof(reveal.Choices[1].UserId) == "number"
+			and reveal.Choices[1].UserId ~= reveal.Choices[2].UserId
+			and choiceFor(reveal, split.Event._cards[1].UserId) == "Split"
+			and choiceFor(reveal, split.Event._cards[2].UserId) == "Steal",
+		"Choice records overlap"
 	)
 	assert(
 		#reveal.EliminatedUserIds == 1 and reveal.EliminatedUserIds[1] == split.Event._cards[1].UserId,

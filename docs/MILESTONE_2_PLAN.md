@@ -313,8 +313,10 @@ Owns all lifecycle:
 - A single `EventState.OnClientEvent` connection.
 - A registry of `{ [EventId] = clientModule }`.
 - Tracks `_activeInstanceId`. **Started payloads always transition:** tear down old view, set `_activeInstanceId` to the new instance, set up new view. **All other payloads (Locked, Suspense, Revealed, Ended) must have `InstanceId == _activeInstanceId` to be processed; payloads for any other InstanceId are silently dropped.** This is the client-side stale-message guard: delayed packets from earlier events are rejected, not teardown triggers.
-- Calls the module's `Teardown()` on `Ended`, on a new `Started`, and on `LocalPlayer` respawn.
-- **Watchdog.** If a phase deadline passes with no follow-up message, the client falls back to a neutral waiting state. It never self-resolves, never auto-submits, and never guesses an outcome.
+- Calls the module's `Teardown()` on `Ended` and on a new `Started`. **Not on respawn** — see below.
+- **Watchdog.** If a phase deadline passes with no follow-up message for `Config.Net.ClientWatchdogSeconds`, the client falls back to a silent neutral waiting state with no new copy. It never self-resolves, never auto-submits, and never guesses an outcome.
+
+**Respawn does not end an event.** `CharacterAdded` is ignored: the `ScreenGui` uses `ResetOnSpawn = false` and the router lives in StarterPlayerScripts, which runs once per player rather than once per spawn. **Character lifecycle is not contestant lifecycle** — standing in the episode is server state, and dying or respawning changes none of it. Tearing down on respawn would strip a selected participant's buttons mid-decision for an incidental death, destroying the only way to exercise a right the server still recognised. Build spec §7.5.
 
 ### `SplitOrStealClient`
 
@@ -322,13 +324,17 @@ Exposes `Start(payload)`, `Update(payload)`, `Teardown()`.
 
 - **Announce (both roles):** participant cards, Marty subtitle bottom-centre, countdown to `AnnounceUntil`.
 - **Decision — participant:** opponent name, countdown to `DecisionDeadline`, two large buttons. After submitting: buttons disabled, locked state shown, no re-send (D-8).
-- **Decision — observer (D-4):** identical minus the buttons, plus the anonymous "1 of 2 locked in" indicator.
+- **Decision — observer (D-4):** identical minus the buttons, plus the anonymous lock indicator. It opens on `ObserverLocked0`, which is an initial render state: the server never sends a `Locked` with a count of zero (build spec §2.1.1).
 - **Suspense (both roles):** neutral tension state driven by `SuspenseUntil`. No result information is present client-side at this point.
-- **Reveal (both roles):** both choices side by side with the outcome, driven by `DisplayUntil`.
+- **Reveal (both roles):** both choices side by side with the outcome, driven by `DisplayUntil`. `Choices` is an array of `{ UserId, Choice }` records; each contestant's choice is found by matching `UserId` against the cards from `Started`, **never** by array position (build spec §2.1, §6.7).
+
+Announce→Decision is the one transition with no server message; the client makes it locally on `AnnounceUntil`. It is presentation-only, and build spec §3.8 is what keeps the server's acceptance window aligned with it.
 
 ### `EventUi`
 
 Deliberately thin: a `ScreenGui` root with `ResetOnSpawn = false`; a countdown label that recomputes `deadline - workspace:GetServerTimeNow()` on `RenderStepped` and never runs a local countdown; a horizontal button row; a status line; a subtitle line; a reveal panel. Mobile: buttons at least 44 px, anchored centre-upper so the thumbstick and jump zones stay clear per the Established UI rules. No theming pass, no animation system.
+
+It also owns the **single** `{brace}` substitution helper for the §4 copy templates, so `EventCopy` stays data-only and no event client scatters its own `gsub`. Exact surface in build spec §7.3.
 
 ### 6.1 Player-facing copy
 
@@ -433,6 +439,7 @@ New scenarios:
 - `EventNetRateLimit` — a burst beyond the budget is dropped, the connection survives, and a later legitimate submission still works.
 - `SplitOrStealTimeoutBudget` — asserts `TimeoutSeconds > Announce + Decision + Suspense + Reveal` for both the production and the debug profile.
 - `SplitOrStealProfileIsolation` — a registry constructed without the harness flag reports `TestProfile = false` and yields the production D-6 timings; the accelerated profile is unreachable outside the harness.
+- `SplitOrStealWindowGuards` additionally pins build spec §3.8: input before `AnnounceUntil` is rejected, and the acceptance window is the advertised `[AnnounceUntil, DecisionDeadline)` rather than the moment `Run` flips the phase.
 - `EventNetScopeIsolation` — a submission against a previous fixture's instance id is rejected after a second fixture starts, the second fixture is unaffected, and exactly one `OnServerEvent` connection exists.
 - `SplitOrStealStartedAudience` — the real Studio player receives exactly one `Started`, with `Role == "Participant"` when selected and `Role == "Observer"` when not, and still receives it while `Spectating` — proving the audience comes from `GetInMatchIds`, not `GetAliveIds`.
 - `HarnessSyntheticIdentity` — the five simulated contestants hold five distinct negative `UserId`s, none equal to the real player's; the real player keeps its actual `Player.UserId`; a removed and re-added `test:01` keeps the same synthetic id; `GetCard` returns a well-formed card for a real and a simulated participant and `nil` for an unknown id.
@@ -492,8 +499,14 @@ Each step is independently reviewable and ends with the three static checks.
    - The selection-time card caching required by build spec §2.1.
 
    *Checkpoint: all Split or Steal harness scenarios pass inside `ScenarioTimeoutSeconds`, including `SplitOrStealProfileIsolation`, `SplitOrStealStartedAudience`, `HarnessSyntheticIdentity`, and `SplitOrStealSimulatedPairIdentity`; `DebugEvent` and the full Milestone 1 suite unaffected.*
-6. **Client router, `EventUi`, `SplitOrStealClient`,** consuming `EventCopy`.
-   *Checkpoint: static checks pass; single-client Studio Play shows the UI appear and tear down.*
+6. **Client router, `EventUi`, `SplitOrStealClient`,** consuming `EventCopy`. Contracts are fixed in build spec §7; the substeps are:
+   1. Prerequisites: the `ChoiceRecord` wire correction (build spec §6.7) and the input-acceptance-window correction (build spec §3.8). *Checkpoint: static checks; full harness suite green.*
+   2. `EventUi` shell, no router. *Checkpoint: static checks.*
+   3. `EventClientRouter` against a stub module. *Checkpoint: stale / unknown / duplicate routing observed in Studio.*
+   4. `SplitOrStealClient`. *Checkpoint: build spec §5.2 group B.*
+   5. `init.client.luau` bootstrap. *Checkpoint: full group B, clean Output.*
+
+   *Checkpoint: static checks pass; build spec §5.2 group B passes via the harness path.* **Not** a production Play session: `SplitOrSteal` is unregistered until step 7 and `MinimumPlayers` is 6, so a lone Studio player cannot start a match. Group C multi-client items are unreachable until step 7.
 7. **Register in `init.server.luau`.** First real end-to-end path.
    *Checkpoint: multi-client matrix items 1, 3, 4, 10.*
 8. **Hardening pass.** Multi-client items 2, 5, 6, 7, 8, 9, 11 — privacy, disconnects, mobile, exploit smoke test, mutual-greed finale.

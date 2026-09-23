@@ -13,7 +13,7 @@ type Outcome = Protocol.Outcome
 type Phase = "Announce" | "Decision" | "Suspense" | "Reveal" | "End"
 type Resolution = {
 	Outcome: Outcome,
-	Choices: { [number]: Choice }?,
+	Choices: { Protocol.ChoiceRecord }?,
 	AbsentUserIds: { number },
 	EliminatedUserIds: { number },
 	EliminatedIds: { string },
@@ -64,11 +64,17 @@ end
 -- The harness calls this on its own event instance for simulated contestants.
 -- Production input still reaches it only through the registered network handler.
 function SplitOrSteal._submit(self: Instance, context: Context, id: string, choice: Choice): boolean
+	-- The acceptance window is the absolute [AnnounceUntil, DecisionDeadline) the client was
+	-- given in Started, not the moment Run happens to flip _phase. RoundManager waits
+	-- _stageSeconds between Start and Run, so a phase-only gate would reject valid input for
+	-- that long after the client's announce countdown had visibly reached zero.
+	local now = workspace:GetServerTimeNow()
 	if
 		self._cleaned
 		or context.IsCancelled()
-		or self._phase ~= "Decision"
-		or workspace:GetServerTimeNow() >= self._decisionDeadline
+		or (self._phase ~= "Announce" and self._phase ~= "Decision")
+		or now < self._announceUntil
+		or now >= self._decisionDeadline
 		or (id ~= self._selected[1] and id ~= self._selected[2])
 		or not isLive(context, id)
 		or self._choices[id] ~= nil
@@ -147,7 +153,10 @@ function SplitOrSteal._resolve(self: Instance, context: Context): Resolution
 	end
 	local choiceA: Choice = self._choices[a] or "Split"
 	local choiceB: Choice = self._choices[b] or "Split"
-	resolution.Choices = { [cardA.UserId] = choiceA, [cardB.UserId] = choiceB }
+	resolution.Choices = {
+		{ UserId = cardA.UserId, Choice = choiceA },
+		{ UserId = cardB.UserId, Choice = choiceB },
+	}
 	local function eliminate(id: string, card: Card, reason: string)
 		table.insert(resolution.EliminatedIds, id)
 		table.insert(resolution.EliminatedUserIds, card.UserId)
@@ -171,7 +180,9 @@ function SplitOrSteal.Run(self: Instance, context: Context)
 		return
 	end
 	local profile = timing(context)
-	if not context.Wait(profile.AnnounceSeconds) then
+	-- Wait to the absolute AnnounceUntil rather than re-waiting the duration, so the phase
+	-- boundary the server keeps matches the one the client was told about.
+	if not context.Wait(math.max(0, self._announceUntil - workspace:GetServerTimeNow())) then
 		return
 	end
 	self._phase = "Decision"

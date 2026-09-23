@@ -63,6 +63,7 @@ All values below are final. `TimeoutSeconds` is **computed from its components i
 | `MaxInputsPerSecond` | `5` | A legitimate client sends one `Choose` per event. Five absorbs a double-tap and a retry while still blunting a spam loop. |
 | `InputBurst` | `5` | Token bucket capacity; refills at `MaxInputsPerSecond`. |
 | `MaxInstanceIdLength` | `64` | Real ids are ~20 characters. The cap exists to bound a hostile string before any comparison. |
+| `ClientWatchdogSeconds` | `2` | Slack past a phase deadline before the client drops to its neutral waiting state (7.4). Presentation only — it never resolves an outcome. Deliberately **not** `TimeoutBufferSeconds`, which is a server abort budget and far too slow for UI feedback. |
 
 Rate-limit state is keyed by `Player`, cleared on `PlayerRemoving` and on scope release.
 
@@ -109,6 +110,7 @@ export type Role = "Participant" | "Observer"
 export type Outcome = "Resolved" | "Forfeit" | "NoContest"
 
 export type ParticipantCard = { UserId: number, DisplayName: string }
+export type ChoiceRecord = { UserId: number, Choice: Choice }
 
 export type Header = {
     Kind: Kind,
@@ -126,7 +128,7 @@ export type Header = {
 | `Started` | `Role: Role`, `Participants: { ParticipantCard }` (exactly 2, ordered by participant id so both clients agree), `AnnounceUntil: number`, `DecisionDeadline: number`, `MartyLine: string` |
 | `Locked` | `LockedCount: number` (0–2) |
 | `Suspense` | `SuspenseUntil: number` |
-| `Revealed` | `Outcome: Outcome`, `Choices: { [number]: Choice }?` (keyed by UserId; **present only when `Outcome == "Resolved"`**), `AbsentUserIds: { number }`, `EliminatedUserIds: { number }`, `DisplayUntil: number` |
+| `Revealed` | `Outcome: Outcome`, `Choices: { ChoiceRecord }?` (one record per selected contestant; **present only when `Outcome == "Resolved"`**), `AbsentUserIds: { number }`, `EliminatedUserIds: { number }`, `DisplayUntil: number` |
 | `Ended` | none |
 
 All timestamps are absolute `workspace:GetServerTimeNow()` values.
@@ -138,6 +140,14 @@ All timestamps are absolute `workspace:GetServerTimeNow()` values.
 This is a correctness requirement, not an optimisation. `RemoveParticipant` deletes the participant record outright, so after a disconnect there is no card left to resolve — and the forfeit path must still name the absent contestant in `AbsentUserIds`. Resolving at selection is the only point at which both cards are guaranteed to exist.
 
 These four fields are the complete set of numeric identity in the protocol. `Header.MatchId` and `Round` are not identity; `Locked.LockedCount` is a count and must never identify a contestant; `InputPayload` carries no identity field at all (2.2).
+
+**Identity is never a table key.** `Choices` is an **array of `ChoiceRecord`**, not a map keyed by `UserId`. Roblox coerces every table key to a string when a table crosses a `RemoteEvent`, so a `UserId`-keyed map arrives with string keys and cannot be indexed by the number the client holds. Numbers inside arrays — and numbers stored as record *values* — survive intact. See 6.6 for the experiment that settled this.
+
+The client must therefore read identity from `record.UserId` and must **not** infer it from array position. The two records follow the same participant-id ordering as `Participants`, which keeps payloads deterministic and diff-friendly, but correctness may not depend on that ordering.
+
+### 2.1.1 `Locked` is never sent with a count of zero
+
+`SplitOrSteal` broadcasts `Locked` only after a submission is accepted, so the first `Locked` a client sees carries `LockedCount == 1`. Zero is the **initial render state** of the decision phase, not a message. A round where nobody submits produces no `Locked` at all. The client renders `EventCopy.SplitOrSteal.ObserverLocked0` on entering Decision and updates it only when a `Locked` arrives.
 
 ### 2.2 Client → server (`EventInput`)
 
@@ -333,6 +343,19 @@ Two call sites need updating for the new parameter: `StudioTestHarness.luau`'s `
 
 `init.server.luau` has two mutually exclusive branches. The production branch constructs `EventNetService.new()` once and passes it to `RoundManager.new`. **The harness branch never reaches that code**, so the harness constructs its own single instance at module scope — not inside `fixture()` — and passes the same instance to every fixture's manager. See 6.1.
 
+### 3.8 The input acceptance window is the advertised deadlines
+
+`SplitOrSteal` accepts a choice **iff** `AnnounceUntil <= workspace:GetServerTimeNow() < DecisionDeadline`, the event has not moved past Decision, and the ordinary identity/liveness/duplicate rules pass. Those two timestamps are exactly what `Started` carried to the client, so the authoritative boundary and the advertised boundary are the same instant.
+
+The window may **not** be gated on the event's internal phase variable alone. `RoundManager` waits `_stageSeconds` between `Start` and `Run` (`RoundManager:379`), and `_announceUntil` is fixed inside `Start`. A phase-only gate therefore rejects valid input for the whole stage delay *after* the client's announce countdown has visibly reached zero — silently, since a rejected submit produces no reply. `Config.Match.StageDelaySeconds` is `0` today, which is why Step 5 shipped without the defect surfacing, but the harness profile uses `0.5` and any future presentation pause would reintroduce it in production.
+
+Two consequences for the implementation:
+
+- `_submit` gates on the absolute timestamps and admits phase `Announce` as well as `Decision`. A choice locked in that pre-`Run` sliver is honoured, and the decision loop's existing early-resolve check picks it up on its first iteration.
+- `Run` waits to the absolute `_announceUntil` rather than re-waiting `AnnounceSeconds`, so the phase the server keeps matches the one it advertised.
+
+Submissions before `AnnounceUntil` are still rejected, which is what keeps the Announce guard in scenario 18 meaningful.
+
 ---
 
 ## 4. Player-facing copy — `src/shared/Copy/EventCopy.luau`
@@ -402,7 +425,7 @@ Fixtures need one shared helper beyond the existing ones: a way to submit a choi
 | 3 | `SplitOrStealSplitSteal` | A `Split`, B `Steal` | Resolve | A eliminated, B alive; `EliminatedUserIds` = {A}; A's `EliminationReason` equals the split-against-steal string **read from `EventCopy`**, never a literal repeated in the test |
 | 4 | `SplitOrStealStealSplit` | A `Steal`, B `Split` | Resolve | Mirror of 3 — proves the truth table is not order-dependent |
 | 5 | `SplitOrStealStealSteal` | Both `Steal` | Resolve | Both eliminated; both reasons equal the mutual-steal string **read from `EventCopy`**, never a literal repeated in the test |
-| 6 | `SplitOrStealTimeout` | Neither submits. **Single match, one round** | Let the decision window expire | Both treated as `Split`; nobody eliminated; no abort; round completes |
+| 6 | `SplitOrStealTimeout` | Neither submits. **Single match, one round** | Let the decision window expire | Both treated as `Split`; nobody eliminated; no abort; round completes. Each contestant's `Split` is located by matching `record.UserId`, never by array position |
 | 7 | `SplitOrStealOneSilent` | A submits `Steal`, B never submits | Let the window expire | B defaults to `Split` and is eliminated; A survives |
 | 8 | `SplitOrStealEarlyResolve` | Both submit immediately | Measure | Suspense begins before `DecisionDeadline`; total round time is well under the full window |
 | 9 | `SplitOrStealDisconnect` | A submits `Steal`, then `RemoveParticipant(B)` | Resolve | `Outcome == "Forfeit"`; `EliminatedUserIds` empty; A alive; `AbsentUserIds` = {B's `UserId` **from the card cached at selection**} — B's record no longer exists by this point, so a late `GetCard` would return `nil` |
@@ -424,13 +447,25 @@ Fixtures need one shared helper beyond the existing ones: a way to submit a choi
 | 25 | `EventNetScopeIsolation` | Two fixtures in sequence, one shared net service | Submit against fixture 1's id after fixture 2 starts | Rejected; fixture 2 unaffected; exactly one `OnServerEvent` connection exists |
 | 26 | `SplitOrStealStartedAudience` | Capture outbound state with the existing `withCapturedState` helper | Run one round, then repeat with the real player eliminated and `Spectating` | The real Studio player receives exactly one `Started`: `Role == "Participant"` when selected, `Role == "Observer"` when not, and it still arrives while `Spectating` — proving the audience comes from `GetInMatchIds`, not `GetAliveIds`. Simulated contestants have no `Player`, so `SendTo` skips them; full fan-out across several real clients stays with plan §9 item 4 |
 | 27 | `HarnessSyntheticIdentity` | A fixture only — no event, no manager | Inspect the roster, then `RemoveParticipant("test:01")` and `AddSimulatedParticipant("test:01")` | The five simulated contestants hold five **distinct negative** `UserId`s; none equals the real player's `UserId`; the real player's record holds its actual `Player.UserId`; the re-added `test:01` holds the **same** synthetic id as before removal; `GetCard` returns `{ UserId, DisplayName }` for both a real and a simulated participant and `nil` for an unknown id |
-| 28 | `SplitOrStealSimulatedPairIdentity` | `withCapturedState`; eliminate the real player **before** the event so selection must pick two simulated contestants, leaving the real player as the `Spectating` observer that receives the payloads | Three sub-cases: (a) one `Split`, one `Steal`; (b) both `Steal`; (c) both removed mid-decision | (a) `Choices` has **exactly two entries under distinct negative keys**, each mapped to that contestant's own choice, and `EliminatedUserIds` is exactly the splitter's synthetic id. (b) `EliminatedUserIds` holds **two distinct** synthetic ids. (c) `AbsentUserIds` holds **two distinct** synthetic ids — which also proves the cards were cached at selection, since neither record still exists. Throughout, `Started.Participants` carries two distinct negative `UserId`s |
+| 28 | `SplitOrStealSimulatedPairIdentity` | `withCapturedState`; eliminate the real player **before** the event so selection must pick two simulated contestants, leaving the real player as the `Spectating` observer that receives the payloads | Three sub-cases: (a) one `Split`, one `Steal`; (b) both `Steal`; (c) both removed mid-decision | (a) `Choices` holds **exactly two records with distinct negative `UserId`s**, each `UserId` still typed `number`, each carrying that contestant's own choice, located by matching `record.UserId` rather than by position; and `EliminatedUserIds` is exactly the splitter's synthetic id. (b) `EliminatedUserIds` holds **two distinct** synthetic ids. (c) `AbsentUserIds` holds **two distinct** synthetic ids — which also proves the cards were cached at selection, since neither record still exists. Throughout, `Started.Participants` carries two distinct negative `UserId`s |
 
 All 26 existing Milestone 1 scenarios must pass unchanged after every step. That 26 is the Milestone 1 suite size and is unrelated to the 28 rows in the table above.
 
 ### 5.1 Multi-client checks that cannot be harness-covered
 
 Unchanged from `MILESTONE_2_PLAN.md` §9. The privacy check (item 2) and the exploit smoke test (item 9) are the two that must not be skipped.
+
+### 5.2 Step 6 client validation matrix
+
+**The harness cannot test the client.** It is server-side, so nothing below in group B or C may be described as automated. Claiming otherwise would manufacture confidence that does not exist.
+
+**How to run group B.** `SplitOrSteal` is not registered in `init.server.luau` until step 7, and `Config.Match.MinimumPlayers` is 6, so a lone Studio player cannot start a production match. Step 6 therefore validates through the **harness path**: set `Config.Debug.EnableStudioHarness = true` and `Config.Debug.Scenario` to a single Split-or-Steal scenario, Play, observe, then revert the flag. The harness drives real `RoundManager` rounds through the real `EventNetService`, so the real Studio client receives genuine `EventState` traffic. Revert `EnableStudioHarness` to `false` before committing.
+
+**A — automated.** `stylua --check src`, `selene src`, the pinned Luau analysis, and the full existing harness suite staying green.
+
+**B — Studio single-client** (harness-driven, one real player): Participant `Started`; Observer `Started`; Spectating-Observer `Started`; Split submission; Steal submission; first local click disables further local submission; server `Locked` handling; `LockedCount` stays anonymous; `ObserverLocked0` renders without any `Locked` message; stale `InstanceId` ignored; unknown `EventId` ignored; a newer `Started` replaces the older UI; `Ended` teardown; **respawn does not tear down an active event**; countdown derives from `GetServerTimeNow`; countdown reaching zero resolves nothing; watchdog neutral state; a delayed `Revealed` recovers the normal Reveal; all four reveal combinations; one-disconnect forfeit; both-disconnect; `Choices` records read back by `UserId` on a real client; no connection accumulation across repeated rounds; mobile interaction sizing under device emulation; zero client errors or warnings in Output.
+
+**C — multi-client, genuinely required.** Privacy (inspect client B while A has chosen — the choice must be absent until `Revealed`); simultaneous reveal across clients; countdown agreement across clients; Participant and Observer rendering at once; real disconnect mid-decision. These remain plan §9 items 1–5 and are reachable only once step 7 registers the event.
 
 ---
 
@@ -485,13 +520,112 @@ The plan's order stands apart from one swap. Three notes:
 
 **What is explicitly unchanged.** Production authentication and identity are untouched. `AddPlayer`, `GetPlayer`, `GetIdForPlayer`, and `_playerById` keep their current behaviour; `EventNetService` still resolves a sender from the authenticated `Player` argument of `OnServerEvent`; and `ValidateInput` still reads only `InstanceId`, `Action`, and `Choice`, so **a client cannot express a `UserId` at all**, synthetic or real. Synthetic ids are outbound-only, are never authenticated against, and are unreachable in a production server (1.5).
 
-**One item left open, and it predates this correction.** `Revealed.Choices` is the only field in the protocol that uses numbers as table **keys**. Roblox's remote-argument documentation warns against mixing numeric and string keys and says non-string indices "such as an Instance, userdata, or function" are coerced to strings, but it does not state whether plain number keys survive the round trip with their type intact. This is not caused by synthetic ids — `{ [1234567] = "Split" }` raises the identical question — and it does not affect `AbsentUserIds` or `EliminatedUserIds`, which are plain arrays whose values happen to be numbers. Settle it empirically in step 6, when a real client first exists, by printing the received key type. If number keys do not survive, the minimal fix is to make `Choices` a two-element array positionally aligned with the already-ordered `Started.Participants`; that change is **not** approved now and would need Ian's sign-off, because it alters the approved representation.
+**The one item this correction left open has since been settled — see 6.7.**
+
+### 6.7 Numeric table keys do not survive a `RemoteEvent`
+
+**Settled empirically during Step 6 reconciliation.** A temporary `RemoteEvent` was created at runtime in a Studio Play session, fired server→client with the production `Revealed` shape, and destroyed; no source file or production semantic was touched. Observed on the client:
+
+| Sent | Received |
+| --- | --- |
+| `Choices = { [123456789] = "Split", [987654321] = "Steal" }` | 2 entries, values intact, **keys are strings** `"123456789"` / `"987654321"` |
+| `choices[123456789]` | `nil` |
+| `choices["123456789"]` | `"Split"` |
+| `{ [-1] = "Split", [-2] = "Steal" }` (synthetic ids) | keys `"-1"` / `"-2"`, same coercion |
+| `AbsentUserIds = { -1, -2 }` | intact array, values still `number` |
+
+Roblox coerces **every** table key to a string across a `RemoteEvent`. No data is lost, but the approved `{ [number]: Choice }` type was not honoured and the client could not index by the `UserId` it holds. Arrays are unaffected, which is why `AbsentUserIds`, `EliminatedUserIds` and `Participants[].UserId` needed no change — in those, numbers are *values*, never keys.
+
+**The correction (approved).** `Choices` becomes an ordered array of explicit records:
+
+```
+export type ChoiceRecord = { UserId: number, Choice: Choice }
+Choices: { ChoiceRecord }?
+```
+
+Self-describing, ordering-independent for identity, and built only from structures this experiment proved wire-safe. Positional `Choice`-only alignment was considered and **rejected**: it would have made a misordered `Participants` array silently misattribute choices, and identity is precisely what this field exists to convey.
+
+This supersedes the contingency floated in 6.6, which proposed exactly that positional form.
 
 ---
 
-## 7. What this document does not decide
+## 7. Step 6 client contracts
+
+Rojo maps `src/client` to `StarterPlayer.StarterPlayerScripts.Client`, so `init.client.luau` is a **LocalScript** and its siblings are ModuleScript children (`script.EventClientRouter`). StarterPlayerScripts runs **once per player, not once per spawn**, which is why respawn handling is an explicit decision rather than a free restart (7.5).
+
+### 7.1 `EventClientRouter` — generic, event-agnostic
+
+Owns the single `EventState.OnClientEvent` connection for the whole session, the `{ [EventId] = module }` registry, `_activeInstanceId`, the active module, and the watchdog timer. It contains **no** Split-or-Steal logic, no GUI and no copy.
+
+| Input | Behaviour |
+| --- | --- |
+| `Started`, unknown `EventId` | Ignore. Do **not** touch `_activeInstanceId` |
+| `Started`, known `EventId` | Teardown the current module if any → adopt the new `InstanceId` → `module:Start(payload)`. Always transitions, including mid-event |
+| Non-`Started`, `InstanceId == _activeInstanceId` | `module:Update(payload)` |
+| Non-`Started`, any other `InstanceId` | Silently drop. **Never** a teardown trigger — this is the stale-message guard |
+| Non-`Started` with no active instance | Drop |
+| `Ended` for the active instance | `module:Teardown()` → clear `_activeInstanceId` |
+| Duplicate or post-teardown message | Falls through the rules above; teardown is idempotent regardless |
+| Malformed payload | Drop. The client does not structurally validate server payloads (2.3: the server is trusted) |
+| `CharacterAdded` | **No teardown** (7.5) |
+
+### 7.2 `SplitOrStealClient` — owns event-specific state
+
+`Start(payload)`, `Update(payload)`, `Teardown()`. State model: Announce → Decision (Participant-Open / Participant-Locked / Observer) → Suspense → Reveal → End, plus the neutral Waiting state of 7.4.
+
+**Announce→Decision has no server message.** The client makes that transition on `AnnounceUntil`. It is presentation-only and decides nothing; 3.8 is what makes the server agree with it.
+
+**Participant.** Both buttons only while in Decision with `Role == "Participant"`. Sends exactly `{ InstanceId, Action = "Choose", Choice }`. On click, disable both buttons and set a local `_submitted` flag — a **local input guard, not an acknowledgement**. The status line must not claim the server accepted anything; server truth arrives as `Locked`. Keep `_submitted` and the server `LockedCount` as separate values: they answer different questions and a rejected submit leaves them disagreeing.
+
+**Observer.** Identical minus the buttons, plus the anonymous lock indicator. Initial Decision render uses `ObserverLocked0` (2.1.1).
+
+**Reveal.** Read each contestant's choice by matching `record.UserId` against the cards from `Started`, never by array position (2.1).
+
+### 7.3 `EventUi` — deliberately small
+
+```
+EventUi.new()                            -- ScreenGui, ResetOnSpawn = false, parented to PlayerGui
+:SetParticipants(cards)
+:SetHeader(eventName)
+:SetSubtitle(text)                       -- Marty line, bottom-centre
+:SetStatus(text)                         -- "" clears
+:SetCountdown(deadline: number?)         -- nil clears; owns the single RenderStepped
+:SetChoices(handler: ((Choice) -> ())?)  -- nil hides the button row
+:SetChoicesEnabled(enabled)              -- local lock without hiding
+:SetReveal(text, choices?)               -- nil hides
+:Format(template, values)                -- the one substitution helper (below)
+:Destroy()
+```
+
+No theming pass, no animation system, no general-purpose framework. Buttons at least 44 px, anchored centre-upper so the thumbstick and jump zones stay clear.
+
+**`EventUi:Format` is the only place `{brace}` templates are substituted.** `EventCopy` stays data-only, and no event client writes its own `gsub`. Section 4's templates use `{opponent}`, `{a}`, `{b}`, `{stealer}`, `{splitter}`, `{absent}`, `{survivor}`.
+
+### 7.4 Countdown and watchdog
+
+`remaining = math.max(0, deadline - workspace:GetServerTimeNow())`, recomputed on `RenderStepped` from the absolute deadline. **Never** a locally decremented timer. At zero the label holds `0` and the UI keeps waiting.
+
+The watchdog arms whenever a phase deadline is set and fires at `deadline + Config.Net.ClientWatchdogSeconds`. It enters a **silent neutral state**: interaction disabled or hidden, timer held at zero, cards/context/subtitle retained. It shows **no new copy** — Milestone 2 adds no watchdog string. It is cancelled by any payload for the active instance, by `Ended`, by a new `Started`, and by teardown; a late `Revealed` resumes the normal Reveal presentation.
+
+It may never synthesise a result, reveal, elimination, Marty line, winner state or event completion. **The client never decides an outcome because its timer reached zero.**
+
+### 7.5 Respawn and teardown
+
+**Character respawn does not tear down an active event.** `CharacterAdded` is ignored by the router. The `ScreenGui` uses `ResetOnSpawn = false` and the router lives in StarterPlayerScripts, so both already survive a respawn.
+
+The reason is a rule, not a convenience: **character lifecycle is not contestant lifecycle.** A contestant's standing in the episode is server state; dying, falling off the map or respawning changes none of it. Tearing the UI down on respawn would strip a selected participant's buttons mid-decision for an incidental death and cost them their choice — the client would have destroyed the only way to exercise a right the server still recognised.
+
+`Teardown()` is idempotent and must release: the `RenderStepped` countdown connection, both button connections, any watchdog task, and the `ScreenGui`. It runs on `Ended`, on a new `Started`, and on explicit router teardown. The router's single `OnClientEvent` connection is never reconnected per event — that is what prevents accumulation across rounds.
+
+### 7.6 Input security — unchanged
+
+The client sends only `{ InstanceId, Action = "Choose", Choice }`. There is no client-selected target, `UserId`, result, outcome, timer, eligibility or elimination, and `ValidateInput` reads only those three fields (2.3). **No `EventNetService` change is required by Step 6** beyond the shared `ChoiceRecord` type. The server-authoritative model is untouched.
+
+---
+
+## 8. What this document does not decide
 
 - Anything in `LORE_BIBLE.md` §14's BLACK BOX register, or its TBD items.
-- Visual design, layout, colour, or animation for the client UI. Section 4 fixes the words, not the presentation.
+- Visual design, layout, colour, or animation for the client UI. Sections 4 and 7 fix the words and the behaviour, not the presentation.
 - Whether a round cap or pacing fallback should exist (6.3).
 - Milestone 3 scope of any kind.

@@ -8,6 +8,9 @@ export type Role = "Participant" | "Observer"
 export type Outcome = "Resolved" | "Forfeit" | "NoContest"
 
 export type ParticipantCard = { UserId: number, DisplayName: string }
+-- Identity travels in the record, never as a table key: Roblox coerces every key to a
+-- string across a RemoteEvent, while numbers inside arrays survive intact.
+export type ChoiceRecord = { UserId: number, Choice: Choice }
 export type Header = {
 	Kind: Kind,
 	EventId: string,
@@ -36,7 +39,7 @@ export type SuspensePayload = Header & {
 export type RevealedPayload = Header & {
 	Kind: "Revealed",
 	Outcome: Outcome,
-	Choices: { [number]: Choice }?, -- Present only for Resolved; keyed by UserId.
+	Choices: { ChoiceRecord }?, -- Present only for Resolved; one record per selected contestant.
 	AbsentUserIds: { number },
 	EliminatedUserIds: { number },
 	DisplayUntil: number,

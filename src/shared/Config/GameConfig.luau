@@ -33,6 +33,9 @@ local GameConfig = {
 		MaxInputsPerSecond = 5,
 		InputBurst = 5,
 		MaxInstanceIdLength = 64,
+		-- Slack past a phase deadline before the client drops to its neutral waiting state.
+		-- Presentation only; it never resolves an outcome.
+		ClientWatchdogSeconds = 2,
 	}),
 	Events = table.freeze({
 		SplitOrSteal = table.freeze(splitOrSteal),
