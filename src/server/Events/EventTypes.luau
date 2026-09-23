@@ -32,8 +32,10 @@ export type EventContext = {
 	Log: (message: string) -> (),
 	Random: Random,
 	TestProfile: boolean, -- Constant; accelerated timings only in the explicit Studio harness.
+	GetInMatchIds: () -> { string },
 	GetPlayer: (id: string) -> Player?,
 	GetParticipantId: (player: Player) -> string?,
+	GetCard: (id: string) -> EventProtocol.ParticipantCard?,
 	Net: {
 		SendTo: (id: string, payload: any) -> (),
 		Broadcast: (payload: any) -> (),

@@ -3,6 +3,7 @@
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local Config = require(ReplicatedStorage.Shared.Config.GameConfig)
+local EventProtocol = require(ReplicatedStorage.Shared.Net.EventProtocol)
 local Types = require(ReplicatedStorage.Shared.Types.GameTypes)
 local State = Config.PlayerState
 
@@ -13,6 +14,8 @@ export type Service = typeof(setmetatable(
 	{} :: {
 		_records: { [string]: Types.ParticipantSnapshot },
 		_playerById: { [string]: Player },
+		_simulatedUserIds: { [string]: number },
+		_nextSimulatedUserId: number,
 		_studioHarness: boolean,
 		_waitingShortageVersion: number,
 	},
@@ -27,6 +30,8 @@ function PlayerStateService.new(studioHarness: boolean?): Service
 	return setmetatable({
 		_records = {} :: { [string]: Types.ParticipantSnapshot },
 		_playerById = {} :: { [string]: Player },
+		_simulatedUserIds = {} :: { [string]: number },
+		_nextSimulatedUserId = -1,
 		_studioHarness = studioHarness == true,
 		-- Remembers even a brief drop below the minimum between manager updates.
 		_waitingShortageVersion = 0,
@@ -52,7 +57,14 @@ end
 function PlayerStateService.AddSimulatedParticipant(self: Service, id: string): string
 	assert(self._studioHarness and RunService:IsStudio() and Config.Debug.EnableStudioHarness, "Test-only")
 	assert(string.sub(id, 1, 5) == "test:" and not self._records[id], "Invalid/duplicate test participant")
-	self._records[id] = { Id = id, Name = id, Simulated = true, State = State.Waiting, InMatch = false }
+	local userId = self._simulatedUserIds[id]
+	if not userId then
+		userId = self._nextSimulatedUserId
+		self._simulatedUserIds[id] = userId
+		self._nextSimulatedUserId -= 1
+	end
+	self._records[id] =
+		{ Id = id, Name = id, UserId = userId, Simulated = true, State = State.Waiting, InMatch = false }
 	return id
 end
 
@@ -71,6 +83,15 @@ end
 
 function PlayerStateService.GetPlayer(self: Service, id: string): Player?
 	return self._playerById[id]
+end
+
+function PlayerStateService.GetCard(self: Service, id: string): EventProtocol.ParticipantCard?
+	local record = self._records[id]
+	if not record or not record.UserId then
+		return nil
+	end
+	local player = self._playerById[id]
+	return { UserId = record.UserId, DisplayName = if player then player.DisplayName else record.Name }
 end
 
 function PlayerStateService.GetIdForPlayer(self: Service, player: Player): string?

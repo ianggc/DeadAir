@@ -210,8 +210,14 @@ function RoundManager._makeContext(self: Manager, token: EventToken): EventTypes
 		Round = snapshot.Round,
 		Random = self._random,
 		TestProfile = self._testProfile,
+		GetInMatchIds = function()
+			return if cancelled() then {} else self._players:GetInMatchIds()
+		end,
 		GetPlayer = function(id)
 			return if cancelled() then nil else self._players:GetPlayer(id)
+		end,
+		GetCard = function(id)
+			return if cancelled() then nil else self._players:GetCard(id)
 		end,
 		GetParticipantId = function(player)
 			return if cancelled() then nil else self._players:GetIdForPlayer(player)

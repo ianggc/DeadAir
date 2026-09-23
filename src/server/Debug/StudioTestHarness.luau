@@ -13,6 +13,8 @@ local RoundManager = require(Server.RoundManager)
 local EventTypes = require(Server.Events.EventTypes)
 local EventNetService = require(Server.Services.EventNetService)
 local EventProtocol = require(ReplicatedStorage.Shared.Net.EventProtocol)
+local EventCopy = require(ReplicatedStorage.Shared.Copy.EventCopy).SplitOrSteal
+local SplitOrSteal = require(Server.Events.SplitOrSteal)
 local Types = require(ReplicatedStorage.Shared.Types.GameTypes)
 local State = Config.MatchState
 
@@ -728,6 +730,12 @@ function scenarios.ServicesAndRegistry()
 		Round = 0,
 		Random = Random.new(Config.Debug.RandomSeed),
 		TestProfile = true,
+		GetInMatchIds = function()
+			return {}
+		end,
+		GetCard = function()
+			return nil
+		end,
 		GetPlayer = function()
 			return nil
 		end,
@@ -1222,7 +1230,615 @@ function scenarios.StartGateRecovery()
 	assert(snapshot.Recoveries == 1, "Start-gate error permanently stopped the loop")
 end
 
-local function releaseFixture()
+type SplitResult = {
+	Value: Fixture,
+	Event: any,
+	Context: EventTypes.EventContext,
+	Sent: { SentState },
+	EndingPlayers: { [string]: Types.ParticipantSnapshot },
+}
+local releaseFixture: () -> ()
+
+local function stateMessage(sent: { SentState }, kind: string): any?
+	for _, item in sent do
+		if item.Payload.Kind == kind then
+			return item.Payload
+		end
+	end
+	return nil
+end
+
+local function splitObserver(value: Fixture)
+	assert(value.Players:Eliminate(value.RealId, "Harness observer"))
+	assert(value.Players:SetSpectating(value.RealId))
+end
+
+local function splitDecision(event: any)
+	awaitCondition(function()
+		return event._phase == "Decision"
+	end)
+end
+
+local function splitSubmit(
+	event: any,
+	context: EventTypes.EventContext,
+	id: string,
+	choice: EventProtocol.Choice
+): boolean
+	return event:_submit(context, id, choice)
+end
+
+local function splitRound(
+	setup: ((Fixture) -> ())?,
+	act: ((Fixture, any, EventTypes.EventContext, { SentState }) -> ())?
+): SplitResult
+	local result: SplitResult? = nil
+	withCapturedState(function(sent)
+		local value = fixture()
+		local event: any = nil
+		local context: EventTypes.EventContext? = nil
+		local endingPlayers: { [string]: Types.ParticipantSnapshot }? = nil
+		local actionDone = false
+		local actionError: string? = nil
+		local wrapped: EventTypes.Definition = {
+			Id = SplitOrSteal.Id,
+			MinParticipants = SplitOrSteal.MinParticipants,
+			TimeoutSeconds = Config.Debug.SplitOrSteal.TimeoutSeconds,
+			Create = function(): EventTypes.Event
+				event = SplitOrSteal.Create()
+				local originalStart = event.Start
+				rawset(event, "Start", function(self: any, eventContext: EventTypes.EventContext)
+					if setup then
+						setup(value)
+					end
+					local aliveAtSelection: { [string]: boolean } = {}
+					for _, id in eventContext.GetAliveIds() do
+						aliveAtSelection[id] = true
+					end
+					originalStart(self, eventContext)
+					for _, id in self._selected do
+						assert(aliveAtSelection[id], "Selection included an ineligible contestant")
+					end
+					context = eventContext
+					if act then
+						task.spawn(function()
+							local ok, err = xpcall(function()
+								act(value, self, eventContext, sent)
+							end, debug.traceback)
+							if not ok then
+								actionError = tostring(err)
+							end
+							actionDone = true
+						end)
+					else
+						actionDone = true
+					end
+				end)
+				return event
+			end,
+		}
+		value.Registry:Register(wrapped)
+		start(value, function(snapshot)
+			if snapshot.State == State.EventEnding then
+				endingPlayers = value.Players:GetSnapshot()
+				manager(value):Stop("One Split or Steal round complete")
+			end
+		end)
+		finished(value, "Aborted")
+		awaitCondition(function()
+			return actionDone
+		end)
+		assert(actionError == nil, tostring(actionError))
+		assert(event and context and endingPlayers, "Split or Steal round was not observed")
+		result = {
+			Value = value,
+			Event = event,
+			Context = context,
+			Sent = sent,
+			EndingPlayers = endingPlayers,
+		}
+	end)
+	releaseFixture()
+	return result :: SplitResult
+end
+
+local function resolvedRound(choiceA: EventProtocol.Choice?, choiceB: EventProtocol.Choice?): SplitResult
+	return splitRound(splitObserver, function(_, event, context)
+		splitDecision(event)
+		if choiceA then
+			assert(splitSubmit(event, context, event._selected[1], choiceA))
+		end
+		if choiceB then
+			assert(splitSubmit(event, context, event._selected[2], choiceB))
+		end
+	end)
+end
+
+function scenarios.HarnessSyntheticIdentity()
+	local value = fixture()
+	local before = value.Players:GetSnapshot()
+	local real = Players:GetPlayers()[1]
+	assert(before[value.RealId].UserId == real.UserId, "Real player identity changed")
+	local seen: { [number]: boolean } = {}
+	for index = 1, Config.Match.MinimumPlayers - 1 do
+		local id = string.format("test:%02d", index)
+		local userId = before[id].UserId
+		assert(userId and userId == -index and not seen[userId] and userId ~= real.UserId, "Synthetic ids overlap")
+		seen[userId] = true
+		local card = value.Players:GetCard(id)
+		assert(card and card.UserId == userId and card.DisplayName == id, "Simulated card invalid")
+	end
+	local realCard = value.Players:GetCard(value.RealId)
+	assert(
+		realCard and realCard.UserId == real.UserId and realCard.DisplayName == real.DisplayName,
+		"Real card invalid"
+	)
+	assert(value.Players:GetCard("unknown") == nil, "Unknown card resolved")
+	value.Players:RemoveParticipant("test:01")
+	value.Players:AddSimulatedParticipant("test:01")
+	local restored = value.Players:GetCard("test:01")
+	assert(restored and restored.UserId == -1, "Synthetic id was not sticky")
+end
+
+function scenarios.SplitOrStealSelection()
+	local first = splitRound(splitObserver)
+	local second = splitRound(splitObserver)
+	local selected = first.Event._selected
+	assert(#selected == 2 and selected[1] ~= selected[2], "Selection did not pick two distinct ids")
+	assert(table.concat(selected, ",") == table.concat(second.Event._selected, ","), "Seeded selection drifted")
+	for _, id in selected do
+		assert(first.Value.Players:GetCard(id), "Selected contestant was absent at selection")
+	end
+end
+
+function scenarios.SplitOrStealSplitSplit()
+	local round = resolvedRound("Split", "Split")
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "Resolved" and #reveal.EliminatedUserIds == 0, "Split/Split outcome wrong")
+	for _, id in round.Event._selected do
+		assert(round.EndingPlayers[id].State == Config.PlayerState.Alive, "Splitter was eliminated")
+	end
+end
+
+function scenarios.SplitOrStealSplitSteal()
+	local round = resolvedRound("Split", "Steal")
+	local reveal = stateMessage(round.Sent, "Revealed")
+	local a, b = round.Event._selected[1], round.Event._selected[2]
+	assert(reveal and reveal.EliminatedUserIds[1] == round.Event._cards[1].UserId, "Wrong splitter eliminated")
+	assert(round.EndingPlayers[a].EliminationReason == EventCopy.EliminationReasons.SplitAgainstSteal, "Wrong reason")
+	assert(round.EndingPlayers[b].State == Config.PlayerState.Alive, "Stealer was eliminated")
+end
+
+function scenarios.SplitOrStealStealSplit()
+	local round = resolvedRound("Steal", "Split")
+	local reveal = stateMessage(round.Sent, "Revealed")
+	local a, b = round.Event._selected[1], round.Event._selected[2]
+	assert(reveal and reveal.EliminatedUserIds[1] == round.Event._cards[2].UserId, "Wrong splitter eliminated")
+	assert(round.EndingPlayers[b].EliminationReason == EventCopy.EliminationReasons.SplitAgainstSteal, "Wrong reason")
+	assert(round.EndingPlayers[a].State == Config.PlayerState.Alive, "Stealer was eliminated")
+end
+
+function scenarios.SplitOrStealStealSteal()
+	local round = resolvedRound("Steal", "Steal")
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and #reveal.EliminatedUserIds == 2, "Mutual Steal did not eliminate both")
+	for _, id in round.Event._selected do
+		assert(round.EndingPlayers[id].EliminationReason == EventCopy.EliminationReasons.MutualSteal, "Wrong reason")
+	end
+end
+
+function scenarios.SplitOrStealTimeout()
+	local round = resolvedRound(nil, nil)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(
+		reveal and reveal.Outcome == "Resolved" and #reveal.EliminatedUserIds == 0,
+		"Timeout did not default to Split"
+	)
+	for _, card in round.Event._cards do
+		assert(reveal.Choices[card.UserId] == "Split", "Missing default choice")
+	end
+end
+
+function scenarios.SplitOrStealOneSilent()
+	local round = resolvedRound("Steal", nil)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.EliminatedUserIds[1] == round.Event._cards[2].UserId, "Silent player did not default")
+end
+
+function scenarios.SplitOrStealEarlyResolve()
+	local round = resolvedRound("Split", "Split")
+	local suspense = stateMessage(round.Sent, "Suspense")
+	assert(suspense and suspense.SuspenseUntil < round.Event._decisionDeadline, "Both locks did not end decision early")
+end
+
+function scenarios.SplitOrStealDisconnect()
+	local round = splitRound(splitObserver, function(value, event, context)
+		splitDecision(event)
+		assert(splitSubmit(event, context, event._selected[1], "Steal"))
+		value.Players:RemoveParticipant(event._selected[2])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "Forfeit" and #reveal.EliminatedUserIds == 0, "Forfeit outcome wrong")
+	assert(reveal.AbsentUserIds[1] == round.Event._cards[2].UserId, "Cached absent id lost")
+	assert(round.EndingPlayers[round.Event._selected[1]].State == Config.PlayerState.Alive, "Survivor was eliminated")
+end
+
+function scenarios.SplitOrStealDisconnectHonoursNothing()
+	local round = splitRound(splitObserver, function(value, event, context)
+		splitDecision(event)
+		assert(splitSubmit(event, context, event._selected[1], "Split"))
+		assert(splitSubmit(event, context, event._selected[2], "Steal"))
+		value.Players:RemoveParticipant(event._selected[2])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "Forfeit" and reveal.Choices == nil, "Absent locked choice leaked")
+	assert(round.EndingPlayers[round.Event._selected[1]].State == Config.PlayerState.Alive, "Splitter did not survive")
+end
+
+function scenarios.SplitOrStealDisconnectDuringSuspense()
+	local round = splitRound(splitObserver, function(value, event, context)
+		splitDecision(event)
+		assert(splitSubmit(event, context, event._selected[1], "Split"))
+		assert(splitSubmit(event, context, event._selected[2], "Steal"))
+		awaitCondition(function()
+			return event._phase == "Suspense"
+		end)
+		value.Players:RemoveParticipant(event._selected[2])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "Forfeit" and #reveal.EliminatedUserIds == 0, "Suspense forfeit not applied")
+end
+
+function scenarios.SplitOrStealBothDisconnect()
+	local round = splitRound(splitObserver, function(value, event)
+		splitDecision(event)
+		for _, id in event._selected do
+			value.Players:RemoveParticipant(id)
+		end
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "NoContest" and #reveal.AbsentUserIds == 2, "Double disconnect was not clean")
+	assert(#reveal.EliminatedUserIds == 0, "NoContest applied eliminations")
+end
+
+function scenarios.SplitOrStealSimulatedPairIdentity()
+	local split = resolvedRound("Split", "Steal")
+	local first = stateMessage(split.Sent, "Started")
+	local reveal = stateMessage(split.Sent, "Revealed")
+	assert(
+		first and first.Participants[1].UserId < 0 and first.Participants[1].UserId ~= first.Participants[2].UserId,
+		"Started ids overlap"
+	)
+	assert(
+		reveal
+			and reveal.Choices[split.Event._cards[1].UserId] == "Split"
+			and reveal.Choices[split.Event._cards[2].UserId] == "Steal",
+		"Choice keys overlap"
+	)
+	assert(
+		#reveal.EliminatedUserIds == 1 and reveal.EliminatedUserIds[1] == split.Event._cards[1].UserId,
+		"Synthetic splitter id wrong"
+	)
+	local mutual = resolvedRound("Steal", "Steal")
+	local mutualReveal = stateMessage(mutual.Sent, "Revealed")
+	assert(
+		mutualReveal
+			and #mutualReveal.EliminatedUserIds == 2
+			and mutualReveal.EliminatedUserIds[1] ~= mutualReveal.EliminatedUserIds[2],
+		"Mutual synthetic ids overlap"
+	)
+	local absent = splitRound(splitObserver, function(value, event)
+		splitDecision(event)
+		for _, id in event._selected do
+			value.Players:RemoveParticipant(id)
+		end
+	end)
+	local absentReveal = stateMessage(absent.Sent, "Revealed")
+	assert(
+		absentReveal
+			and #absentReveal.AbsentUserIds == 2
+			and absentReveal.AbsentUserIds[1] ~= absentReveal.AbsentUserIds[2],
+		"Cached absent ids overlap"
+	)
+end
+
+function scenarios.SplitOrStealRevealOrdering()
+	local observedSent: { SentState }? = nil
+	local round = splitRound(function(value)
+		splitObserver(value)
+		local original = value.Players.Eliminate
+		rawset(value.Players :: any, "Eliminate", function(self: PlayerStateService.Service, id: string, reason: string)
+			assert(observedSent and stateMessage(observedSent, "Revealed"), "Elimination preceded reveal")
+			return original(self, id, reason)
+		end)
+	end, function(_, event, context, sent)
+		observedSent = sent
+		splitDecision(event)
+		assert(splitSubmit(event, context, event._selected[1], "Steal"))
+		assert(splitSubmit(event, context, event._selected[2], "Steal"))
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Reveal missing")
+end
+
+function scenarios.SplitOrStealDuplicate()
+	local round = splitRound(splitObserver, function(_, event, context)
+		splitDecision(event)
+		local id = event._selected[1]
+		assert(splitSubmit(event, context, id, "Split"), "First choice rejected")
+		assert(not splitSubmit(event, context, id, "Steal"), "Duplicate choice accepted")
+		assert(event._choices[id] == "Split", "Duplicate changed locked choice")
+		assert(splitSubmit(event, context, event._selected[2], "Split"))
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Duplicate scenario did not resolve")
+end
+
+function scenarios.SplitOrStealIneligible()
+	local round = splitRound(splitObserver, function(value, event, context)
+		splitDecision(event)
+		local nonselected: string? = nil
+		for _, id in context.GetAliveIds() do
+			if id ~= event._selected[1] and id ~= event._selected[2] then
+				nonselected = id
+				break
+			end
+		end
+		assert(nonselected and not splitSubmit(event, context, nonselected, "Steal"), "Nonselected choice accepted")
+		assert(not splitSubmit(event, context, value.RealId, "Steal"), "Eliminated choice accepted")
+		value.Players:AddSimulatedParticipant("test:late")
+		assert(not splitSubmit(event, context, "test:late", "Steal"), "Lobby choice accepted")
+		assert(next(event._choices) == nil, "Ineligible input changed choices")
+		assert(splitSubmit(event, context, event._selected[1], "Split"))
+		assert(splitSubmit(event, context, event._selected[2], "Split"))
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Ineligible scenario did not resolve")
+end
+
+function scenarios.SplitOrStealWindowGuards()
+	local round = splitRound(splitObserver, function(_, event, context)
+		local id = event._selected[1]
+		assert(not splitSubmit(event, context, id, "Steal"), "Announce input accepted")
+		splitDecision(event)
+		assert(splitSubmit(event, context, id, "Split"))
+		assert(splitSubmit(event, context, event._selected[2], "Split"))
+		awaitCondition(function()
+			return event._phase == "Suspense"
+		end)
+		assert(not splitSubmit(event, context, id, "Steal"), "Suspense input accepted")
+		awaitCondition(function()
+			return event._phase == "Reveal"
+		end)
+		assert(not splitSubmit(event, context, id, "Steal"), "Reveal input accepted")
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Window scenario did not resolve")
+end
+
+function scenarios.SplitOrStealCancellation()
+	local round = splitRound(splitObserver, function(value, event, context, sent)
+		splitDecision(event)
+		manager(value):Stop("Cancel decision")
+		assert(not splitSubmit(event, context, event._selected[1], "Steal"), "Cancelled input accepted")
+		awaitCondition(function()
+			return stateMessage(sent, "Ended") ~= nil
+		end)
+	end)
+	assert(round.Event._cleaned and net._scope == nil, "Cancellation leaked scope")
+	assert(not stateMessage(round.Sent, "Revealed") and stateMessage(round.Sent, "Ended"), "Cancellation state wrong")
+	for _, id in round.Event._selected do
+		assert(round.EndingPlayers[id].EliminationReason == nil, "Cancellation eliminated a contestant")
+	end
+end
+
+function scenarios.SplitOrStealCleanupIdempotent()
+	local event = SplitOrSteal.Create()
+	local broadcasts = 0
+	local context = { Net = {
+		Broadcast = function()
+			broadcasts += 1
+		end,
+	} }
+	event:Cleanup(context :: any)
+	event:Cleanup(context :: any)
+	assert(broadcasts == 1, "Cleanup broadcast more than once")
+end
+
+function scenarios.SplitOrStealTimeoutBudget()
+	local function check(profile: {
+		AnnounceSeconds: number,
+		DecisionSeconds: number,
+		SuspenseSeconds: number,
+		RevealSeconds: number,
+		TimeoutBufferSeconds: number,
+		TimeoutSeconds: number,
+	})
+		local phases = profile.AnnounceSeconds
+			+ profile.DecisionSeconds
+			+ profile.SuspenseSeconds
+			+ profile.RevealSeconds
+		assert(profile.TimeoutSeconds == phases + profile.TimeoutBufferSeconds, "Timeout is not derived from phases")
+		assert(profile.TimeoutSeconds > phases, "Timeout has no buffer")
+	end
+	check(Config.Events.SplitOrSteal)
+	check(Config.Debug.SplitOrSteal)
+end
+
+function scenarios.SplitOrStealProfileIsolation()
+	local registry = EventRegistry.new()
+	assert(not registry:IsStudioHarness(), "Production registry entered test profile")
+	local event: any = SplitOrSteal.Create()
+	local cards = {
+		["test:01"] = { UserId = -1, DisplayName = "test:01" },
+		["test:02"] = { UserId = -2, DisplayName = "test:02" },
+	}
+	local context: EventTypes.EventContext = {
+		MatchId = 1,
+		Round = 1,
+		Random = Random.new(Config.Debug.RandomSeed),
+		TestProfile = registry:IsStudioHarness(),
+		GetAliveIds = function()
+			return { "test:01", "test:02" }
+		end,
+		GetInMatchIds = function()
+			return {}
+		end,
+		GetCard = function(id)
+			return cards[id]
+		end,
+		GetPlayer = function()
+			return nil
+		end,
+		GetParticipantId = function()
+			return nil
+		end,
+		Eliminate = function()
+			return false
+		end,
+		IsCancelled = function()
+			return false
+		end,
+		Wait = function()
+			return true
+		end,
+		Log = function() end,
+		Net = { SendTo = function() end, Broadcast = function() end, OnInput = function() end },
+	}
+	local now = workspace:GetServerTimeNow()
+	event:Start(context)
+	assert(
+		math.abs((event._announceUntil - now) - Config.Events.SplitOrSteal.AnnounceSeconds)
+			< Config.Match.ActivePollSeconds,
+		"Production announce timing lost"
+	)
+	assert(
+		event._decisionDeadline - event._announceUntil == Config.Events.SplitOrSteal.DecisionSeconds,
+		"Debug decision timing leaked"
+	)
+	assert(SplitOrSteal.TimeoutSeconds == Config.Events.SplitOrSteal.TimeoutSeconds, "Production timeout changed")
+	event:Cleanup(context)
+end
+
+function scenarios.SplitOrStealStartedAudience()
+	local participant = splitRound(function(value)
+		for index = 2, Config.Match.MinimumPlayers - 1 do
+			assert(value.Players:Eliminate(string.format("test:%02d", index), "Harness selection"))
+		end
+	end, function(_, event, context)
+		splitDecision(event)
+		assert(splitSubmit(event, context, event._selected[1], "Split"))
+		assert(splitSubmit(event, context, event._selected[2], "Split"))
+	end)
+	local count = 0
+	for _, item in participant.Sent do
+		if item.Payload.Kind == "Started" then
+			count += 1
+			assert(item.Payload.Role == "Participant", "Selected player received observer role")
+		end
+	end
+	assert(count == 1, "Selected player did not receive exactly one Started")
+	local observer = resolvedRound("Split", "Split")
+	count = 0
+	for _, item in observer.Sent do
+		if item.Payload.Kind == "Started" then
+			count += 1
+			assert(item.Payload.Role == "Observer", "Spectator did not receive observer role")
+		end
+	end
+	assert(count == 1, "Spectator did not receive exactly one Started")
+end
+
+function scenarios.SplitOrStealMutualGreedNoWinner()
+	local value = fixture()
+	local event: any = nil
+	local actionError: string? = nil
+	value.Registry:Register({
+		Id = SplitOrSteal.Id,
+		MinParticipants = SplitOrSteal.MinParticipants,
+		TimeoutSeconds = Config.Debug.SplitOrSteal.TimeoutSeconds,
+		Create = function(): EventTypes.Event
+			event = SplitOrSteal.Create()
+			local originalStart = event.Start
+			rawset(event, "Start", function(self: any, context: EventTypes.EventContext)
+				for index = 2, Config.Match.MinimumPlayers - 1 do
+					assert(value.Players:Eliminate(string.format("test:%02d", index), "Harness finale"))
+				end
+				originalStart(self, context)
+				task.spawn(function()
+					local ok, err = xpcall(function()
+						splitDecision(self)
+						assert(splitSubmit(self, context, self._selected[1], "Steal"))
+						assert(splitSubmit(self, context, self._selected[2], "Steal"))
+					end, debug.traceback)
+					if not ok then
+						actionError = tostring(err)
+					end
+				end)
+			end)
+			return event
+		end,
+	})
+	start(value)
+	local snapshot = finished(value, "NoWinner")
+	assert(actionError == nil, tostring(actionError))
+	assert(event and snapshot.LastResult.WinnerId == nil, "Mutual Steal produced a winner")
+end
+
+function scenarios.SplitOrStealStaleInstance()
+	local value = fixture()
+	local oldInstanceId: string? = nil
+	local roundsEnded = 0
+	local actionsDone = 0
+	local actionError: string? = nil
+	value.Registry:Register({
+		Id = SplitOrSteal.Id,
+		MinParticipants = SplitOrSteal.MinParticipants,
+		TimeoutSeconds = Config.Debug.SplitOrSteal.TimeoutSeconds,
+		Create = function(): EventTypes.Event
+			local event: any = SplitOrSteal.Create()
+			local originalStart = event.Start
+			rawset(event, "Start", function(self: any, context: EventTypes.EventContext)
+				if oldInstanceId == nil then
+					splitObserver(value)
+				end
+				originalStart(self, context)
+				local scope = net._scope
+				assert(scope, "Missing scope")
+				local currentInstanceId = scope.InstanceId
+				task.spawn(function()
+					local ok, err = xpcall(function()
+						splitDecision(self)
+						if oldInstanceId then
+							assert(currentInstanceId ~= oldInstanceId, "Round reused InstanceId")
+							net:_receive(Players:GetPlayers()[1], inputFor(oldInstanceId))
+							assert(next(self._choices) == nil, "Stale input changed current round")
+							assert(splitSubmit(self, context, self._selected[1], "Split"))
+							assert(splitSubmit(self, context, self._selected[2], "Split"))
+						else
+							oldInstanceId = currentInstanceId
+							assert(splitSubmit(self, context, self._selected[1], "Steal"))
+							assert(splitSubmit(self, context, self._selected[2], "Steal"))
+						end
+					end, debug.traceback)
+					if not ok then
+						actionError = tostring(err)
+					end
+					actionsDone += 1
+				end)
+			end)
+			return event
+		end,
+	})
+	start(value, function(snapshot)
+		if snapshot.State == State.EventEnding then
+			roundsEnded += 1
+			if roundsEnded == 2 then
+				manager(value):Stop("Stale instance verified")
+			end
+		end
+	end)
+	finished(value, "Aborted")
+	assert(roundsEnded == 2 and actionsDone == 2 and actionError == nil, tostring(actionError))
+end
+
+releaseFixture = function()
 	if not currentFixture then
 		return
 	end
