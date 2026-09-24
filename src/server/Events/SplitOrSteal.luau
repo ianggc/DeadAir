@@ -106,6 +106,7 @@ function SplitOrSteal.Start(self: Instance, context: Context)
 	assert(cardA and cardB, "Selected contestant card missing")
 	self._cards = { cardA, cardB }
 	local profile = timing(context)
+	context.HoldPresentation(profile.AnnounceSeconds + profile.SuspenseSeconds + profile.RevealSeconds)
 	self._announceUntil = workspace:GetServerTimeNow() + profile.AnnounceSeconds
 	self._decisionDeadline = self._announceUntil + profile.DecisionSeconds
 	self._phase = "Announce"

@@ -232,14 +232,14 @@ local function withNetScope(callback: (Fixture, Player, EventNetService.Scope) -
 	assert(ok, tostring(err))
 end
 
-type SentState = { Player: Player, Payload: any }
+type SentState = { Player: Player, Payload: any, At: number }
 local function withCapturedState(callback: ({ SentState }) -> ())
 	local sent: { SentState } = {}
 	local remote = net._eventState
 	-- Capture the final engine send; all scope/audience/stamping guards still run.
 	rawset(net :: any, "_eventState", {
 		FireClient = function(_, player: Player, payload: any)
-			table.insert(sent, { Player = player, Payload = payload })
+			table.insert(sent, { Player = player, Payload = payload, At = workspace:GetServerTimeNow() })
 			-- Keep assertions on captured payloads while exercising the real Studio client.
 			remote:FireClient(player, payload)
 		end,
@@ -744,6 +744,7 @@ function scenarios.ServicesAndRegistry()
 		GetParticipantId = function()
 			return nil
 		end,
+		HoldPresentation = function() end,
 		Net = { SendTo = function() end, Broadcast = function() end, OnInput = function() end },
 		GetAliveIds = function()
 			return {}
@@ -1705,6 +1706,7 @@ function scenarios.SplitOrStealProfileIsolation()
 		GetParticipantId = function()
 			return nil
 		end,
+		HoldPresentation = function() end,
 		Eliminate = function()
 			return false
 		end,
@@ -1852,6 +1854,249 @@ function scenarios.SplitOrStealStaleInstance()
 	end)
 	finished(value, "Aborted")
 	assert(roundsEnded == 2 and actionsDone == 2 and actionError == nil, tostring(actionError))
+end
+
+local function assertRevealBeforeEnded(sent: { SentState }, minimumGap: number): any
+	local reveal, revealAt, revealIndex = nil, nil, nil
+	local endedAt, endedIndex = nil, nil
+	for index, item in sent do
+		if item.Payload.Kind == EventProtocol.Kind.Revealed then
+			reveal, revealAt, revealIndex = item.Payload, item.At, index
+		elseif item.Payload.Kind == EventProtocol.Kind.Ended then
+			endedAt, endedIndex = item.At, index
+		end
+	end
+	assert(reveal and revealAt and revealIndex and endedAt and endedIndex, "Missing Revealed or Ended")
+	assert(revealIndex < endedIndex, "Ended preceded Revealed")
+	assert(endedAt - revealAt >= minimumGap, "Ended truncated the reveal window")
+	return reveal
+end
+
+local function finalTwoScenario(
+	kind: string,
+	act: (Fixture, any, EventTypes.EventContext) -> (),
+	verify: (Fixture, any, { SentState }, Types.MatchResult) -> ()
+)
+	withCapturedState(function(sent)
+		local value = fixture()
+		local event: any = nil
+		local actionDone = false
+		local actionError: string? = nil
+		value.Registry:Register({
+			Id = SplitOrSteal.Id,
+			MinParticipants = SplitOrSteal.MinParticipants,
+			TimeoutSeconds = Config.Debug.SplitOrSteal.TimeoutSeconds,
+			Create = function(): EventTypes.Event
+				event = SplitOrSteal.Create()
+				local originalStart = event.Start
+				rawset(event, "Start", function(self: any, context: EventTypes.EventContext)
+					for index = 2, Config.Match.MinimumPlayers - 1 do
+						assert(value.Players:Eliminate(string.format("test:%02d", index), "Harness finale"))
+					end
+					originalStart(self, context)
+					task.spawn(function()
+						local ok, err = xpcall(function()
+							act(value, self, context)
+						end, debug.traceback)
+						if not ok then
+							actionError = tostring(err)
+						end
+						actionDone = true
+					end)
+				end)
+				return event
+			end,
+		})
+		start(value)
+		local snapshot = finished(value, kind)
+		awaitCondition(function()
+			return actionDone
+		end)
+		assert(actionError == nil and event, tostring(actionError))
+		verify(value, event, sent, snapshot.LastResult)
+	end)
+end
+
+function scenarios.EventHoldNotRequested()
+	local value = fixture()
+	local eliminatedAt, cleanupAt = 0, 0
+	local runReturned = false
+	value.Registry:Register(definition(value, {
+		Run = function(context)
+			eliminateSimulated(value, context)
+			eliminatedAt = workspace:GetServerTimeNow()
+			context.Wait(Config.Debug.EventTimeoutSeconds)
+			runReturned = true
+		end,
+		Cleanup = function()
+			cleanupAt = workspace:GetServerTimeNow()
+		end,
+	}))
+	start(value)
+	finished(value, "Winner")
+	assert(value.CleanupCount == 1 and not runReturned, "No-hold event did not exit early")
+	assert(eliminatedAt > 0 and cleanupAt - eliminatedAt < 0.5, "No-hold early exit was delayed")
+end
+
+function scenarios.SplitOrStealFinalRevealHold()
+	finalTwoScenario("Winner", function(value, event, context)
+		splitDecision(event)
+		for _, id in event._selected do
+			assert(splitSubmit(event, context, id, if id == value.RealId then "Steal" else "Split"))
+		end
+	end, function(value, _, sent, result)
+		local reveal = assertRevealBeforeEnded(sent, Config.Debug.SplitOrSteal.RevealSeconds)
+		assert(reveal.Outcome == "Resolved" and #reveal.EliminatedUserIds == 1, "Final Split/Steal changed")
+		assert(result.WinnerId == value.RealId, "Stealer did not win")
+	end)
+end
+
+function scenarios.SplitOrStealFinalForfeitReveal()
+	local absentUserId: number? = nil
+	finalTwoScenario("Winner", function(value, event)
+		splitDecision(event)
+		local absentId = if event._selected[1] == value.RealId then event._selected[2] else event._selected[1]
+		local card = value.Players:GetCard(absentId)
+		assert(card, "Missing selected contestant card")
+		absentUserId = card.UserId
+		value.Players:RemoveParticipant(absentId)
+	end, function(value, _, sent, result)
+		local reveal = assertRevealBeforeEnded(sent, Config.Debug.SplitOrSteal.RevealSeconds)
+		assert(reveal.Outcome == "Forfeit", "Final disconnect did not reveal Forfeit")
+		assert(#reveal.EliminatedUserIds == 0, "Forfeit added an elimination")
+		assert(#reveal.AbsentUserIds == 1 and reveal.AbsentUserIds[1] == absentUserId, "Absent card id lost")
+		assert(result.WinnerId == value.RealId, "Survivor did not win")
+	end)
+end
+
+function scenarios.SplitOrStealAnnounceDisconnectHold()
+	local absentUserId: number? = nil
+	finalTwoScenario("Winner", function(value, event, context)
+		-- The harness stage delay keeps the event in Announce after the advertised
+		-- announce deadline; removing here exercises a hold latched before Run.
+		assert(context.Wait(Config.Debug.SplitOrSteal.AnnounceSeconds + Config.Match.ActivePollSeconds))
+		assert(event._phase == "Announce", "Removal did not occur during Announce")
+		local absentId: string = if event._selected[1] == value.RealId then event._selected[2] else event._selected[1]
+		for index, id in event._selected do
+			if id == absentId then
+				absentUserId = event._cards[index].UserId
+			end
+		end
+		assert(absentUserId, "Selection did not cache absent card")
+		value.Players:RemoveParticipant(absentId)
+		assert(value.Players:GetCard(absentId) == nil, "Absent card remained in player service")
+	end, function(value, event, sent, result)
+		local reveal = assertRevealBeforeEnded(sent, Config.Debug.SplitOrSteal.RevealSeconds)
+		assert(reveal.Outcome == "Forfeit" and reveal.Choices == nil, "Announce loss did not reveal Forfeit")
+		assert(#reveal.EliminatedUserIds == 0, "Announce forfeit added an elimination")
+		assert(#reveal.AbsentUserIds == 1 and reveal.AbsentUserIds[1] == absentUserId, "Cached absent id lost")
+		assert(result.Kind == "Winner" and result.WinnerId == value.RealId, "Survivor did not win")
+		local endedCount = 0
+		for _, item in sent do
+			if item.Payload.Kind == EventProtocol.Kind.Ended then
+				endedCount += 1
+			end
+		end
+		assert(endedCount == 1 and event._cleaned and net._scope == nil, "Cleanup or scope release changed")
+	end)
+end
+
+function scenarios.SplitOrStealFinalNoWinnerHold()
+	finalTwoScenario("NoWinner", function(_, event, context)
+		splitDecision(event)
+		for _, id in event._selected do
+			assert(splitSubmit(event, context, id, "Steal"))
+		end
+	end, function(_, _, sent, result)
+		local reveal = assertRevealBeforeEnded(sent, Config.Debug.SplitOrSteal.RevealSeconds)
+		assert(reveal.Outcome == "Resolved" and #reveal.EliminatedUserIds == 2, "Final mutual Steal changed")
+		assert(result.Kind == "NoWinner" and result.WinnerId == nil, "Mutual Steal produced a winner")
+	end)
+end
+
+function scenarios.EventHoldRespectsTimeout()
+	local value = fixture()
+	local timeout = Config.Debug.StageDelaySeconds * 2
+	local startedAt, cleanupAt = 0, 0
+	local runReturned = false
+	local held = definition(value, {
+		Start = function(context)
+			startedAt = workspace:GetServerTimeNow()
+			context.HoldPresentation(Config.Debug.EventTimeoutSeconds + timeout)
+		end,
+		Run = function(context)
+			eliminateSimulated(value, context)
+			context.Wait(Config.Debug.EventTimeoutSeconds)
+			runReturned = true
+		end,
+		Cleanup = function()
+			cleanupAt = workspace:GetServerTimeNow()
+		end,
+	})
+	held.TimeoutSeconds = timeout
+	value.Registry:Register(held)
+	start(value)
+	finished(value, "Winner")
+	assert(value.CleanupCount == 1 and not runReturned, "Deadline did not pre-empt held worker")
+	assert(
+		startedAt > 0 and cleanupAt - startedAt <= timeout + Config.Match.ActivePollSeconds * 4,
+		"Hold exceeded event deadline"
+	)
+end
+
+function scenarios.EventHoldRespectsStop()
+	withCapturedState(function(sent)
+		local value = fixture()
+		local stoppedAt, cleanupAt = 0, 0
+		value.Registry:Register(definition(value, {
+			Start = function(context)
+				context.HoldPresentation(Config.Debug.EventTimeoutSeconds)
+			end,
+			Run = function(context)
+				eliminateSimulated(value, context)
+				context.Wait(Config.Match.ActivePollSeconds * 2)
+				stoppedAt = workspace:GetServerTimeNow()
+				manager(value):Stop("Hold stop test")
+				context.Wait(Config.Debug.EventTimeoutSeconds)
+			end,
+			Cleanup = function(context)
+				cleanupAt = workspace:GetServerTimeNow()
+				local scope = net._scope
+				assert(scope and scope.IsCancelled() and scope.IsActive(), "Stop changed cleanup scope order")
+				context.Net.Broadcast({ Kind = EventProtocol.Kind.Ended })
+			end,
+		}))
+		start(value)
+		finished(value, "Winner")
+		assert(value.CleanupCount == 1 and stoppedAt > 0, "Stop skipped held cleanup")
+		assert(cleanupAt - stoppedAt < 0.5, "Presentation hold deferred Stop")
+		assert(stateMessage(sent, EventProtocol.Kind.Ended), "Stop cleanup did not send Ended")
+		assert(net._scope == nil, "Stop cleanup did not release scope")
+	end)
+end
+
+function scenarios.ProductionRegistrationContract()
+	local production = EventRegistry.new()
+	production:Register(SplitOrSteal)
+	assert(SplitOrSteal.Id == "SplitOrSteal" and SplitOrSteal.MinParticipants == 2, "Production identity changed")
+	assert(SplitOrSteal.StudioOnly == nil, "Split or Steal became Studio-only")
+	local profile = Config.Events.SplitOrSteal
+	assert(SplitOrSteal.TimeoutSeconds == profile.TimeoutSeconds, "Production timeout changed")
+	assert(
+		profile.TimeoutSeconds
+			== profile.AnnounceSeconds
+				+ profile.DecisionSeconds
+				+ profile.SuspenseSeconds
+				+ profile.RevealSeconds
+				+ profile.TimeoutBufferSeconds,
+		"Production timeout lost its component sum"
+	)
+	assert(not pcall(production.Register, production, DebugEvent), "DebugEvent entered production registry")
+	local eligible = production:GetEligible(nil, 2)
+	assert(#eligible == 1 and eligible[1].Id == SplitOrSteal.Id, "Final-two event not eligible")
+	assert(#production:GetEligible(nil, 1) == 0, "Event selected below minimum")
+	assert(#production:GetEligible(SplitOrSteal.Id, 2) == 1, "Sole eligible event could not repeat")
+	assert(SplitOrSteal.Create() ~= SplitOrSteal.Create(), "Factory reused an event instance")
 end
 
 releaseFixture = function()

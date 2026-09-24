@@ -21,6 +21,8 @@ local EventProtocol = require(ReplicatedStorage.Shared.Net.EventProtocol)
 -- Publish results before eliminating: an elimination can cancel the event worker.
 -- Cancellation stops input immediately. Outbound sends remain available during
 -- Cleanup and expire only when the manager releases the network scope afterwards.
+-- HoldPresentation is a non-yielding Start-time declaration. It bounds the
+-- manager's decided-match early exit without deferring Stop or the event timeout.
 
 export type EventContext = {
 	MatchId: number,
@@ -36,6 +38,7 @@ export type EventContext = {
 	GetPlayer: (id: string) -> Player?,
 	GetParticipantId: (player: Player) -> string?,
 	GetCard: (id: string) -> EventProtocol.ParticipantCard?,
+	HoldPresentation: (seconds: number) -> (),
 	Net: {
 		SendTo: (id: string, payload: any) -> (),
 		Broadcast: (payload: any) -> (),

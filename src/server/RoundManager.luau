@@ -17,6 +17,7 @@ RoundManager.__index = RoundManager
 
 type EventToken = {
 	InstanceId: string,
+	HoldSeconds: number,
 	Scope: EventNetService.Scope?,
 	ScopeActive: boolean,
 	Event: EventTypes.Event,
@@ -222,6 +223,10 @@ function RoundManager._makeContext(self: Manager, token: EventToken): EventTypes
 		GetParticipantId = function(player)
 			return if cancelled() then nil else self._players:GetIdForPlayer(player)
 		end,
+		HoldPresentation = function(seconds: number)
+			assert(type(seconds) == "number" and seconds >= 0 and seconds < math.huge, "Invalid presentation hold")
+			token.HoldSeconds = seconds
+		end,
 		Net = table.freeze({
 			SendTo = function(id: string, payload: any)
 				if not scope.IsActive() then
@@ -356,6 +361,7 @@ function RoundManager._runEvent(self: Manager)
 		Event = event,
 		Cancelled = false,
 		ScopeActive = false,
+		HoldSeconds = 0,
 		InstanceId = string.format(
 			"%d:%d:%d:%d",
 			self._match:GetSnapshot().MatchId,
@@ -389,9 +395,16 @@ function RoundManager._runEvent(self: Manager)
 		end
 		done = true
 	end)
+	local holdUntil: number? = nil
 	while not done and self._running and not token.Error do
 		if #self._players:GetAliveIds() <= 1 then
-			break
+			if token.HoldSeconds <= 0 then
+				break
+			end
+			holdUntil = holdUntil or math.min(workspace:GetServerTimeNow() + token.HoldSeconds, deadline or math.huge)
+			if workspace:GetServerTimeNow() >= holdUntil then
+				break
+			end
 		end
 		if deadline and workspace:GetServerTimeNow() >= deadline then
 			token.Error = "Event timed out: " .. definition.Id

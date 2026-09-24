@@ -13,11 +13,12 @@ else
 	local MatchStateService = require(script.Services.MatchStateService)
 	local EventNetService = require(script.Services.EventNetService)
 	local EventRegistry = require(script.Events.EventRegistry)
+	local SplitOrSteal = require(script.Events.SplitOrSteal)
 	local RoundManager = require(script.RoundManager)
 	local playerState = PlayerStateService.new()
 	local matchState = MatchStateService.new()
-	-- Real events are deliberately absent from Milestone 1.
 	local registry = EventRegistry.new()
+	registry:Register(SplitOrSteal)
 	local net = EventNetService.new()
 	local manager = RoundManager.new(playerState, matchState, registry, net)
 
