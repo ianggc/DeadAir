@@ -1,6 +1,6 @@
 # Dead Air — Project Status
 
-Last updated: 2026-09-23
+Last updated: 2026-09-24
 
 This file is the fast session-context document.
 
@@ -199,7 +199,7 @@ Approved Split or Steal decisions (Established 2026-09-21):
 
 As-built files (Steps 1–6, committed): `src/shared/Net/EventProtocol.luau`, `src/shared/Copy/EventCopy.luau`, `src/server/Services/EventNetService.luau`, `src/server/Events/SplitOrSteal.luau`, `src/client/EventClientRouter.luau`, `src/client/SplitOrStealClient.luau`, `src/client/Ui/EventUi.luau`; plus modifications to `default.project.json`, `GameConfig`, `EventTypes`, `PlayerStateService`, `RoundManager`, `init.client.luau`, and the Studio harness. The client modules are siblings of `init.client.luau` per build spec §7, not under a `Events/` folder as the plan's §2 table first sketched.
 
-Still to change in Step 7: `EventTypes` and `RoundManager` for the presentation hold, `SplitOrSteal.Start` to declare it, `init.server.luau` for registration, and the Studio harness for scenarios 29–35.
+Still to change in Step 7: `EventTypes` and `RoundManager` for the presentation hold, `SplitOrSteal.Start` to declare it, `init.server.luau` for registration, and the Studio harness for scenarios 29–36.
 
 Architectural rules settled before implementation: `EventNetService` is a server-lifetime singleton performing transport validation only; `RoundManager` keeps sole ownership of the `immediate()` non-yield wrapper; `EventContext.TestProfile` selects an accelerated `Debug.SplitOrSteal` timing profile so the harness stays inside `ScenarioTimeoutSeconds` without changing the approved D-6 production timings.
 
@@ -221,10 +221,10 @@ Milestone 1 is committed as `34c661f`; the lore bible and Milestone 2 plan as `6
 
 Step 7 is the final Milestone 2 production integration. Its contract was reconciled against the committed source on 2026-09-23 and is normative in `docs/MILESTONE_2_BUILD_SPEC.md` §8.
 
-1. Review the Step 7 amendments: build spec §3.9 (presentation hold), §5.3 (new scenarios 29–35), §6.8 (why the truncation happened), §8 (the whole Step 7 contract), and plan §5.1 item 6, §7 and §11.
+1. Review the Step 7 amendments: build spec §3.9 (presentation hold), §5.3 (new scenarios 29–36), §6.8 (why the truncation happened), §8 (the whole Step 7 contract), and plan §5.1 item 6, §7 and §11.
 2. Hand Codex build spec §8.9 and have it execute the gates in order. It stops at any STOP condition rather than improvising. Gate 4 is the safe stopping point: the lifecycle correction proven, the event still unregistered.
 3. **Multi-client procedure — decided 2026-09-24.** Three real Studio clients (Participant A, Participant B, Observer C), with a temporary `Config.Match.MinimumPlayers` reduction as validation scaffolding only: never committed, restored to the production value of **6** immediately after the test, and verified as 6 in the working tree before checkpointing. Six clients are not required for Step 7 completion. Nothing else may be weakened to make a test pass. Build spec §8.8 is normative.
 4. **Pacing remains yours to decide.** With one registered event, two contestants who both keep splitting produce a match that cannot end (§6.3, §8.3). Step 7 documents it and changes no gameplay; a round cap would be new gameplay and needs your approval.
-5. **Presentation hold — approved 2026-09-24.** `HoldPresentation` is the authoritative Step 7 solution to the match-ending reveal truncation (plan §5.1 item 6, build spec §3.9). `SplitOrSteal` requests `SuspenseSeconds + RevealSeconds` — 6s production, 0.5s harness. `RoundManager` honours the bounded hold under the documented invariants: the event deadline stays the hard upper bound, a completed `Run` pre-empts it, explicit `Stop` always wins, winner/no-winner evaluation follows the settled event lifecycle, and the client must not compensate by ignoring `Ended`. The rejected alternatives and why they fail are recorded in §3.9 so they are not re-proposed.
+5. **Presentation hold — approved 2026-09-24.** `HoldPresentation` is the authoritative Step 7 solution to the match-ending reveal truncation (plan §5.1 item 6, build spec §3.9). `SplitOrSteal` requests `AnnounceSeconds + SuspenseSeconds + RevealSeconds` — **9s production, 0.75s harness**, corrected 2026-09-24 from the original 6s/0.5s so the hold also covers a final-two contestant lost during Announce. The event timeout is unchanged at 26s. `RoundManager` honours the bounded hold under the documented invariants: the event deadline stays the hard upper bound, a completed `Run` pre-empts it, explicit `Stop` always wins, winner/no-winner evaluation follows the settled event lifecycle, and the client must not compensate by ignoring `Ended`. The rejected alternatives and why they fail are recorded in §3.9 so they are not re-proposed.
 6. Step 6 follow-ups L-2, L-3 and L-4 are all deferred (build spec §8.10). Do not let them creep into Step 7.
 7. Milestone 2 may not be called complete until every condition in build spec §8.8 is satisfied, each with named evidence.

@@ -1,6 +1,6 @@
 # Dead Air — Milestone 2 Architecture Plan
 
-Last updated: 2026-09-23
+Last updated: 2026-09-24
 
 Status: **Approved architecture. Steps 1–6 implemented and committed at `73a805d`; Step 7 specified and not started.** Milestone 2 is **not** complete — the completion gate is build spec §8.8.
 
@@ -281,7 +281,7 @@ These follow from the locked decisions but were not stated verbatim. They were l
 3. **Forfeit hides the absent contestant's choice.** Direct consequence of D-2.
 4. **Reveal precedes elimination.** Technical necessity described above.
 5. **Announce-phase and post-decision input is rejected.** The 12-second window in D-6 is the decision window specifically.
-6. **The event keeps its terminal presentation when the match is already decided.** `RoundManager` stops polling an active event as soon as `#GetAliveIds() <= 1`, which would otherwise cancel Split or Steal roughly one 0.05s poll after its own eliminations land — truncating the reveal on exactly the rounds that decide a match, and suppressing the forfeit/no-contest reveal entirely at two contestants. The event therefore declares a bounded presentation hold that the manager honours before that early exit. Normative contract: build spec §3.9. Derived from D-6 (the reveal is an approved 4-second phase) plus the reveal-before-eliminate rule in 5.1.4. **Added at Step 7 reconciliation and approved by Ian on 2026-09-24. `HoldPresentation` is the authoritative Step 7 solution and is binding, not optional.** `SplitOrSteal` requests `SuspenseSeconds + RevealSeconds`: **6s** in production (2 + 4) and **0.5s** under the harness profile (0.25 + 0.25).
+6. **The event keeps its terminal presentation when the match is already decided.** `RoundManager` stops polling an active event as soon as `#GetAliveIds() <= 1`, which would otherwise cancel Split or Steal roughly one 0.05s poll after its own eliminations land — truncating the reveal on exactly the rounds that decide a match, and suppressing the forfeit/no-contest reveal entirely at two contestants. The event therefore declares a bounded presentation hold that the manager honours before that early exit. Normative contract: build spec §3.9. Derived from D-6 (the reveal is an approved 4-second phase) plus the reveal-before-eliminate rule in 5.1.4. **Added at Step 7 reconciliation and approved by Ian on 2026-09-24. `HoldPresentation` is the authoritative Step 7 solution and is binding, not optional.** `SplitOrSteal` requests `AnnounceSeconds + SuspenseSeconds + RevealSeconds`: **9s** in production (3 + 2 + 4) and **0.75s** under the harness profile (0.25 + 0.25 + 0.25). The event's `TimeoutSeconds` is unchanged at 26s. **Corrected 2026-09-24** from the original `Suspense + Reveal` (6s / 0.5s): the manager latches the hold the instant `alive <= 1`, but a final-two contestant lost during Announce cannot be resolved until Announce ends, so the shorter hold could expire mid-reveal. Build spec §3.9 carries the trace and the reason Decision never contributes.
 
 ### 5.2 Studio harness test profile
 
@@ -463,6 +463,7 @@ Added at Step 7 for the presentation hold and production registration (build spe
 - `EventHoldRespectsTimeout` — a hold longer than the event timeout neither defers the deadline nor converts a decided match into `Aborted`.
 - `EventHoldRespectsStop` — `Stop` during a hold cancels immediately, `Cleanup` runs once, `Ended` is still broadcast.
 - `ProductionRegistrationContract` — a registry built without the harness flag accepts `SplitOrSteal` and rejects `DebugEvent`.
+- `SplitOrStealAnnounceDisconnectHold` — final two, a selected contestant removed **during Announce**: the forfeit reveal is broadcast and still displayed for the full `RevealSeconds` before `Ended`, and the match result stays correct. Added 2026-09-24; this is the scenario that fails at the superseded 6s hold.
 
 All 26 existing Milestone 1 scenarios must continue to pass unchanged. Build spec §5 is authoritative for the exact assertions; this list is the summary.
 

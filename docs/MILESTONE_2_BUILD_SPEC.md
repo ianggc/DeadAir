@@ -1,6 +1,6 @@
 # Dead Air — Milestone 2 Build Spec
 
-Last updated: 2026-09-23
+Last updated: 2026-09-24
 
 Status: **Steps 1–6 implemented and committed at `73a805d`. Step 7 specified here and not started.** Sections 1–7 are the as-built contract for Steps 1–6; section 8 is the normative Step 7 contract added by the Step 7 reconciliation.
 
@@ -56,7 +56,7 @@ All values below are final. `TimeoutSeconds` is **computed from its components i
 
 `Config.Debug.ScenarioTimeoutSeconds` stays at **45**. Do not raise it.
 
-**Step 7 addition.** The §3.9 presentation hold costs at most `SuspenseSeconds + RevealSeconds` = **0.5s** per match under this profile, and only on the round that decides the match, because the hold is an upper bound that a completed `Run` pre-empts. Add 0.5s per match to the rows above; every permitted shape keeps its margin, and the prohibited last row stays prohibited for the same reason as before.
+**Step 7 addition.** The §3.9 presentation hold costs at most `AnnounceSeconds + SuspenseSeconds + RevealSeconds` = **0.75s** per match under this profile, and only on the round that decides the match, because the hold is an upper bound that a completed `Run` pre-empts. Add 0.75s per match to the rows above; every permitted shape keeps its margin, and the prohibited last row stays prohibited for the same reason as before.
 
 ### 1.3 `GameConfig.Net`
 
@@ -430,10 +430,28 @@ end
 **Value for `SplitOrSteal`.** In `Start`, after the profile is resolved:
 
 ```
-context.HoldPresentation(profile.SuspenseSeconds + profile.RevealSeconds)
+context.HoldPresentation(profile.AnnounceSeconds + profile.SuspenseSeconds + profile.RevealSeconds)
 ```
 
-That is **6s** in production (2 + 4) and **0.5s** under the harness profile (0.25 + 0.25). Suspense + Reveal is the correct sum because it must cover both shapes: a post-elimination truncation needs `RevealSeconds`, and a final-two liveness loss needs the event's whole remaining lifecycle after its decision loop breaks, which is Suspense followed by Reveal. Both fit their budgets. The worst case is a liveness loss at the decision deadline, which latches the hold at its latest possible moment: production `3 + 12 + 6 = 21s` against a 26s timeout, harness `0.25 + 2 + 0.5 = 2.75s` plus the 0.5s `Debug.StageDelaySeconds` the deadline also covers = 3.25s against 5s. Invariant 2's clamp means even a misdeclared hold cannot breach either budget.
+That is **9s** in production (3 + 2 + 4) and **0.75s** under the harness profile (0.25 + 0.25 + 0.25). The event's `TimeoutSeconds` is unchanged at **26s** production / **5s** harness; the hold is a bound on the manager's early exit, never an addition to the timeout budget.
+
+**Why Announce is included — corrected 2026-09-24 after Pass 1 review (D-1).** This value was first derived as `Suspense + Reveal`, on the assumption that the hold latches at the same moment the event's decision loop breaks on liveness. That assumption holds for a Decision-phase loss and for the post-elimination case, but **not** during Announce. The manager latches the instant `#GetAliveIds() <= 1`, while `Run` is still inside `context.Wait(announceUntil - now)` and cannot resolve anything until Announce ends. Traced at production timings with exactly two contestants and a selected contestant lost at T₀+0.5:
+
+```
+T₀+0.5  alive → 1; manager latches holdUntil = T₀+6.5   (old 6s value)
+T₀+3    announce ends; decision loop breaks on liveness immediately
+T₀+3    Suspense broadcast; Wait(2)
+T₀+5    Revealed (Forfeit) broadcast; Wait(4) would return at T₀+9
+T₀+6.5  hold expires → break → _cleanup → Ended
+```
+
+The survivor saw 1.5s of a 4s reveal. Including `AnnounceSeconds` closes the blind window: the gap between the earliest possible latch and the event's first opportunity to react is at most `AnnounceSeconds` (plus `StageDelaySeconds`, which is 0 in production).
+
+**Decision never contributes to the required hold.** At exactly two alive, the only two alive contestants *are* the selected pair, so any drop to `alive <= 1` means a selected contestant is gone and the decision loop breaks within one `ActivePollSeconds` tick. `Announce + Suspense + Reveal` is therefore both sufficient and minimal for every reachable shape: an Announce-phase loss, a Decision-phase loss, and a post-elimination decided match.
+
+**Budgets.** The worst case is a liveness loss at the decision deadline, which latches the hold at its latest possible moment: production `3 + 12 + 9 = 24s` against a 26s timeout, harness `0.25 + 2 + 0.75 = 3.0s` plus the 0.5s `Debug.StageDelaySeconds` the deadline also covers = 3.5s against 5s. Invariant 2's clamp means even a misdeclared hold cannot breach either budget.
+
+**The extra `AnnounceSeconds` also resolves Pass 1's D-2.** At the old value the Decision-phase path finished within ~0.1s of hold expiry — correct, but with no slack, so any future pause added after the decision loop would have silently reintroduced truncation. The corrected value leaves roughly three seconds of margin on that path.
 
 **Timeout, error and cancellation behaviour is otherwise unchanged.** `Cleanup` still runs on every path, still broadcasts `Ended` while the outbound scope is active, and `ReleaseScope` still follows it (§4.2 of the plan). Zero-survivor and one-survivor outcomes keep their existing results and differ only in that the reveal which produced them is now actually visible.
 
@@ -556,13 +574,14 @@ New harness scenarios for the §3.9 presentation hold and the §8.2 registration
 | --- | --- | --- | --- |
 | 29 | `EventHoldNotRequested` | A fixture event that never calls `HoldPresentation`, eliminating down to one alive and then waiting | The manager still breaks immediately at `alive <= 1`; `Cleanup` once; result `Winner`. Pins the behaviour `ActiveDepartures` depends on, so the §3.9 change cannot regress it |
 | 30 | `SplitOrStealFinalRevealHold` | Reduce to exactly 2 contestants; Split + Steal | `Revealed` is broadcast, and the `Ended` broadcast follows **no earlier than** `Config.Debug.SplitOrSteal.RevealSeconds` after it; result `Winner`, `WinnerId` = the stealer |
-| 31 | `SplitOrStealFinalForfeitReveal` | Exactly 2 contestants; remove one mid-decision | A `Revealed` with `Outcome == "Forfeit"` is broadcast **before** `Ended`; `EliminatedUserIds` empty; `AbsentUserIds` = the removed contestant's card id; result `Winner` = survivor. Without §3.9 no `Revealed` is broadcast at all |
+| 31 | `SplitOrStealFinalForfeitReveal` | Exactly 2 contestants; remove one **mid-decision** | A `Revealed` with `Outcome == "Forfeit"` is broadcast **before** `Ended`, and `Ended` follows it by **no less than `Config.Debug.SplitOrSteal.RevealSeconds`**; `EliminatedUserIds` empty; `AbsentUserIds` = the removed contestant's card id; result `Winner` = survivor. Without §3.9 no `Revealed` is broadcast at all. **The gap assertion is required, not optional — a zero gap pins ordering only and cannot detect an undersized hold (Pass 1 finding D-3)** |
 | 32 | `SplitOrStealFinalNoWinnerHold` | Exactly 2 contestants; both `Steal` | `Revealed` precedes `Ended` by at least the reveal duration; both eliminated; result `NoWinner` with `WinnerId` nil (D-7) |
 | 33 | `EventHoldRespectsTimeout` | A fixture declaring a hold longer than its `TimeoutSeconds`, decided early | The hold is clamped: the event ends at or before its deadline, the match does **not** return `Aborted` because of the hold, and no event stays active past `TimeoutSeconds` |
 | 34 | `EventHoldRespectsStop` | A fixture declaring a long hold; `Stop` during the hold | Cancellation is immediate, not deferred; `Cleanup` exactly once; `Ended` still broadcast; scope released afterwards |
 | 35 | `ProductionRegistrationContract` | A registry constructed **without** the harness flag | `Register(SplitOrSteal)` succeeds with `Id == "SplitOrSteal"`, `MinParticipants == 2`, `TimeoutSeconds == Config.Events.SplitOrSteal.TimeoutSeconds` and that value equal to its component sum; `Register(DebugEvent)` **fails**; `GetEligible(nil, 2)` includes `SplitOrSteal`; `GetEligible(nil, 1)` does not |
+| 36 | `SplitOrStealAnnounceDisconnectHold` | Exactly 2 contestants; remove a selected contestant **during Announce** — before `_phase` reaches `"Decision"`, which is what distinguishes this from scenario 31 | `Revealed` is broadcast with `Outcome == "Forfeit"` (or `"NoContest"` if both are removed); `AbsentUserIds` carries the id **from the card cached at selection**, since the record no longer exists; `Ended` follows `Revealed` by **no less than `Config.Debug.SplitOrSteal.RevealSeconds`**; the match result is still the correct `Winner` = survivor (or `NoWinner` with a nil `WinnerId` for the both-removed variant). **This is the scenario that fails at the old `Suspense + Reveal` value and passes at `Announce + Suspense + Reveal`** |
 
-Scenarios 30–32 are the regression net for §3.9 and must fail if the hold is removed. Assert the ordering and the elapsed gap between the captured `Revealed` and `Ended` payloads, not a wall-clock sleep.
+Scenarios 30–32 and 36 are the regression net for §3.9 and must fail if the hold is removed or undersized. Assert the ordering and the elapsed gap between the captured `Revealed` and `Ended` payloads, not a wall-clock sleep. Scenario 36 must inject the removal **before** the event's phase reaches `Decision`; a helper that waits for `Decision` first (as scenario 31's does) silently tests the covered path instead of the blind Announce window.
 
 ---
 
@@ -844,7 +863,7 @@ Every rejection stays silent: no error, no reply, no probe channel.
 **`PROJECT_STATUS.md` may not describe Milestone 2 as complete until all of the following are true**, and each claim must name how it was verified:
 
 1. `stylua --check src`, `selene src`, and the pinned `luau-lsp` analysis all pass on the final tree.
-2. The full harness suite passes with **zero** failures, including scenarios 29–35, and the measured runtime is recorded.
+2. The full harness suite passes with **zero** failures, including scenarios 29–36, and the measured runtime is recorded.
 3. `SplitOrSteal` is registered in the production branch, and a harness-disabled Play session boots cleanly with it registered.
 4. Group B (single-client) is complete with Output free of project errors and warnings.
 5. Group C (multi-client) is complete, **including privacy and simultaneous reveal**, which may no longer be deferred.
@@ -892,7 +911,7 @@ Every gate ends with `stylua --check src`, `selene src`, and the pinned Luau ana
 | 1 | `EventTypes`: add `HoldPresentation` to `EventContext` and document it in the header contract comment | Static checks pass | the signature or the non-yield rule cannot be honoured as written |
 | 2 | `RoundManager`: `EventToken.HoldSeconds`, the `_makeContext` setter, and the §3.9 poll loop with all four invariants. **No registration yet** | Static checks; **all 61 existing scenarios green and unchanged** | any of the 61 regresses — watch `ActiveDepartures`, `ZeroSurvivors`, `Timeout`, `StopDuringEvent`, `StopDuringFinalElimination` |
 | 3 | `SplitOrSteal.Start` calls `HoldPresentation(profile.SuspenseSeconds + profile.RevealSeconds)` | Static checks; every existing Split-or-Steal scenario green | any scenario exceeds `ScenarioTimeoutSeconds` |
-| 4 | Scenarios 29–35 (§5.3) | Full suite green at 68; runtime recorded | any new scenario fails, or the suite no longer fits `ScenarioTimeoutSeconds` without raising it. **Safe stopping point: the lifecycle correction is complete and proven with the event still unregistered** |
+| 4 | Scenarios 29–36 (§5.3) | Full suite green at 69; runtime recorded | any new scenario fails, or the suite no longer fits `ScenarioTimeoutSeconds` without raising it. **Safe stopping point: the lifecycle correction is complete and proven with the event still unregistered** |
 | 5 | Register `SplitOrSteal` in the production branch of `init.server.luau` | Static checks; full suite green; a harness-disabled Play session boots with the event registered, runs no harness, and waits below six players | the production boot warns or errors, or `DebugEvent` becomes selectable in production |
 | 6 | Group B single-client pass through the production path | Group B complete; Output clean | any project error or warning, or any GUI/connection accumulation across rounds |
 | 7 | Group C multi-client pass using an §8.8 procedure | Plan §9 items 1–8, 10 and 11 observed and recorded | **privacy or simultaneous reveal fails.** That is a correctness and security failure, not polish — stop immediately |
