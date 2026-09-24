@@ -12,13 +12,13 @@ This file is the fast session-context document.
 
 ## Current phase
 
-**Milestone 2 Steps 1–6 implemented and committed (`73a805d`, `origin/master`). Step 7 specified and not started. Milestone 2 is NOT complete.**
+**Milestone 2 COMPLETE.** Steps 1–7 are implemented, validated, reviewed, and checkpointed through `dccb7ae` (the Step 7 production-integration commit). The Opus architect approved final completion after the Step 7 production evidence review; this documentation closeout records that verdict.
 
 Milestone 1's server match foundation and Studio harness remain committed (`34c661f`); the lore bible and Milestone 2 plan at `61b429b`.
 
-Milestone 2 is the Split or Steal vertical slice. Implemented and committed so far: `GameConfig` `Net`/`Events`/`Debug.SplitOrSteal` blocks, `EventProtocol`, the `DeadAirRemotes` declaration, the `PlayerStateService` identity mapping, `EventNetService`, the `EventContext` extension and `RoundManager` wiring, `EventCopy`, the `SplitOrSteal` server module, and the Step 6 client slice (`EventClientRouter`, `SplitOrStealClient`, `EventUi`, the `init.client.luau` bootstrap). The harness carries 61 scenarios and last ran 61 passed / 0 failed.
+Milestone 2 delivered **one production event**, Split or Steal, as the reference vertical slice. Its reusable event architecture remains intact: the production registry selects it; the server-lifetime `EventNetService` handles authoritative `EventState`/`EventInput` scope, identity, validation, and rate limiting; the generic `EventContext` and `RoundManager` retain lifecycle and elimination authority; and `EventClientRouter` with `EventUi` provides the client event view. The generic presentation hold protects the reveal before final-two `Winner` or `NoWinner` evaluation. Disconnects resolve as `Forfeit` or `NoContest` under the approved rules. The other five launch events and later systems remain unimplemented.
 
-**`SplitOrSteal` is deliberately not registered in `init.server.luau` yet.** Step 7 is the production integration: the match-ending presentation-hold correction, registration, and the end-to-end plus multi-client validation that registration makes reachable. Its normative contract is `docs/MILESTONE_2_BUILD_SPEC.md` §8, and §8.8 is the gate that must be satisfied before any document calls Milestone 2 complete. The other five launch events and all later systems remain unimplemented.
+The completed Step 7 production integration and validation satisfy `docs/MILESTONE_2_BUILD_SPEC.md` §8.8. The final configuration is `Config.Match.MinimumPlayers = 6`, `Config.Debug.EnableStudioHarness = false`, and production `Config.Match.StageDelaySeconds = 0`.
 
 `docs/LORE_BIBLE.md` is authoritative for narrative canon and now governs where it conflicts with other documents.
 
@@ -179,7 +179,7 @@ Also established by this pass:
 
 Still deliberately unresolved and not to be filled in: everything in the lore bible's §14 BLACK BOX register, plus its TBD items (original-era dates, location, show title, network, ownership, staff, original-contestant names and biographies, and memory persistence).
 
-## Second implementation milestone — Steps 1–6 implemented, Step 7 not started
+## Second implementation milestone — complete
 
 **Split or Steal vertical slice only.** Full architecture, remote contract, lifecycle, test matrix, and implementation order: `docs/MILESTONE_2_PLAN.md`.
 
@@ -197,9 +197,25 @@ Approved Split or Steal decisions (Established 2026-09-21):
 - Non-selected in-match contestants get the live simplified observer view.
 - Text-only Marty subtitle during Announce; no voice/audio system yet.
 
-As-built files (Steps 1–6, committed): `src/shared/Net/EventProtocol.luau`, `src/shared/Copy/EventCopy.luau`, `src/server/Services/EventNetService.luau`, `src/server/Events/SplitOrSteal.luau`, `src/client/EventClientRouter.luau`, `src/client/SplitOrStealClient.luau`, `src/client/Ui/EventUi.luau`; plus modifications to `default.project.json`, `GameConfig`, `EventTypes`, `PlayerStateService`, `RoundManager`, `init.client.luau`, and the Studio harness. The client modules are siblings of `init.client.luau` per build spec §7, not under a `Events/` folder as the plan's §2 table first sketched.
+As-built files (Steps 1–7, checkpointed through `dccb7ae`): `src/shared/Net/EventProtocol.luau`, `src/shared/Copy/EventCopy.luau`, `src/server/Services/EventNetService.luau`, `src/server/Events/SplitOrSteal.luau`, `src/client/EventClientRouter.luau`, `src/client/SplitOrStealClient.luau`, `src/client/Ui/EventUi.luau`; plus modifications to `default.project.json`, `GameConfig`, `EventTypes`, `PlayerStateService`, `RoundManager`, `init.server.luau`, `init.client.luau`, and the Studio harness. The client modules are siblings of `init.client.luau` per build spec §7, not under a `Events/` folder as the plan's §2 table first sketched.
 
-Still to change in Step 7: `EventTypes` and `RoundManager` for the presentation hold, `SplitOrSteal.Start` to declare it, `init.server.luau` for registration, and the Studio harness for scenarios 29–36.
+Step 7 added `HoldPresentation` to `EventContext` and `RoundManager`, declared `AnnounceSeconds + SuspenseSeconds + RevealSeconds` in `SplitOrSteal.Start` (**9s production, 0.75s harness**), registered `SplitOrSteal` in production, and expanded the Studio harness to 69 scenarios. The hold is bounded by the event deadline, ends early when `Run` completes, and never delays explicit `Stop`; reveal precedes eliminations and `Ended` follows the approved reveal window. Final-two Split/Steal can yield `Winner`; mutual Steal yields `NoWinner`; both remain match-manager decisions.
+
+### Milestone 2 completion evidence (2026-09-24)
+
+- **Automated:** complete Studio harness **69 passed / 0 failed**, measured runtime **371.110 seconds**. This includes the original Milestone 1 cases, Step 1–6 cases, and Step 7 hold/registration regressions. `ActiveDepartures`, zero-survivor, timeout, cancellation, cleanup/scope release, and production `DebugEvent` exclusion remained green.
+- **Production boot and routing:** harness-disabled production boot was clean and waited below the six-player minimum. `SplitOrSteal` was registered; `DebugEvent` remained production-excluded. The client router/UI booted normally, and the production event path sent real `EventState` and accepted a real participant `EventInput`.
+- **Real multi-client:** Studio Server + three real clients, with a temporary minimum-player reduction used only for validation and then restored to 6. Participant A / Participant B / Observer C roles were observed. The observer had no private choice controls or pre-reveal choice; `LockedCount` was anonymous. The shared reveal reached all three clients in one recorded round within **0.007977 seconds** by server-clock receipt timestamps. Identical absolute phase deadlines supported countdown agreement across clients.
+- **Security and departures:** live adversarial input checks covered malformed/missing/stale instances, wrong actions and choices, unknown extra fields, forged identity/target/outcome/timer data, duplicate input, observer submission, and rate-limit exhaustion/recovery; invalid data had no trusted effect. Real selected-player disconnects during Announce and Decision produced `Forfeit` with cached absent identity and no event elimination. Both selected players disconnecting produced `NoContest`, no additional event eliminations, and observer reveal delivery. Recorded deciding `Revealed`→`Ended` gaps were about four seconds.
+- **Outcomes and continuity:** Split/Split continued without a false winner; Split/Steal and Steal/Split eliminated the splitter; final-two Steal/Steal produced `NoWinner`. `Winner` and `NoWinner` both completed end to end and reset to `WaitingForPlayers`; another match started cleanly. A late joiner received no current-event UI and entered the next match. Active UI survived respawn, then tore down on `Ended`; repeated rounds showed no accumulating GUI. Device emulation covered portrait **360×719** and landscape, with observed choice buttons about **132×52** and **140×52** pixels respectively; a portrait tap submitted a real choice.
+- **Final checks:** `stylua --check src`, `selene src` (0 errors/warnings/parse errors), Rojo sourcemap, pinned `luau-lsp` 1.70 analysis (exit 0, no code diagnostics), and `git diff --check` passed on the final validated source. The standalone analyzer emitted only its documented file-watcher warning. No temporary validation source edits remained.
+
+### Carried items and observation limits
+
+- **NEW-1 (LOW):** `HoldPresentation` accounting assumes production `StageDelaySeconds = 0`, which is the current value. Revisit the accounting if a future milestone makes that production delay non-zero.
+- **L-2 (DEFER):** `EventUi` still imports Split-or-Steal-specific copy. **L-3 (DEFER):** a theoretical `PlayerGui` `WaitForChild` boot race remains. **L-4 (DEFER):** a malformed server `Forfeit` payload could theoretically misattribute an unmatched absent id. These are not Milestone 2 blockers; build spec §8.10 records their disposition.
+- **Pacing:** with Split or Steal as the only registered event, two contestants who always choose Split can repeat forever. A round cap or forced result would be new gameplay and was not added (build spec §6.3/§8.3).
+- **Explicit Pass 2 observation limits, non-blocking:** exhaustive client-memory inspection was not performed; controlled same-pair A/B privacy reversal was not recorded; the displayed mobile virtual-controller overlay clearance was not directly observed; internal `RBXScriptConnection` counts were not enumerated; `WinnerId = nil` was not separately printed in the live `NoWinner` run; a departed player's previously locked choice was not separately exercised live; and exact extra-key spellings `Result` and `State` were not separately sent live. The live privacy, UI-lifecycle, outcome and adversarial observations above stand. Source contracts and automated harness coverage additionally pin `NoWinner`/nil `WinnerId`, locked-choice forfeit behavior, sanitized extra fields, and scope/connection cleanup; those specific live observations are not claimed.
 
 Architectural rules settled before implementation: `EventNetService` is a server-lifetime singleton performing transport validation only; `RoundManager` keeps sole ownership of the `immediate()` non-yield wrapper; `EventContext.TestProfile` selects an accelerated `Debug.SplitOrSteal` timing profile so the harness stays inside `ScenarioTimeoutSeconds` without changing the approved D-6 production timings.
 
@@ -215,16 +231,8 @@ Out of Milestone 2 scope: the other five events, Airtime, XP, levels, persistenc
 - Save-system implementation details.
 - Any new event, power-up, rarity, currency, monetization mechanic, progression track, or major system.
 
-## Next recommended action
+## Next recommended action — Milestone 3 planning handoff
 
-Milestone 1 is committed as `34c661f`; the lore bible and Milestone 2 plan as `61b429b`; Milestone 2 Steps 1–6 as `73a805d`, which matches `origin/master`.
+Plan Milestone 3 from the completed Milestone 2 baseline; do not treat the other five launch events or later systems as already implemented. Vote-Off is expected to need an **additive shared `EventProtocol` input variant that carries a target**. Plan that protocol extension when Vote-Off is scoped; it does **not** require redesign of `RoundManager`, `EventRegistry`, or `EventNetService`. The carried items above remain visible for that planning pass.
 
-Step 7 is the final Milestone 2 production integration. Its contract was reconciled against the committed source on 2026-09-23 and is normative in `docs/MILESTONE_2_BUILD_SPEC.md` §8.
-
-1. Review the Step 7 amendments: build spec §3.9 (presentation hold), §5.3 (new scenarios 29–36), §6.8 (why the truncation happened), §8 (the whole Step 7 contract), and plan §5.1 item 6, §7 and §11.
-2. Hand Codex build spec §8.9 and have it execute the gates in order. It stops at any STOP condition rather than improvising. Gate 4 is the safe stopping point: the lifecycle correction proven, the event still unregistered.
-3. **Multi-client procedure — decided 2026-09-24.** Three real Studio clients (Participant A, Participant B, Observer C), with a temporary `Config.Match.MinimumPlayers` reduction as validation scaffolding only: never committed, restored to the production value of **6** immediately after the test, and verified as 6 in the working tree before checkpointing. Six clients are not required for Step 7 completion. Nothing else may be weakened to make a test pass. Build spec §8.8 is normative.
-4. **Pacing remains yours to decide.** With one registered event, two contestants who both keep splitting produce a match that cannot end (§6.3, §8.3). Step 7 documents it and changes no gameplay; a round cap would be new gameplay and needs your approval.
-5. **Presentation hold — approved 2026-09-24.** `HoldPresentation` is the authoritative Step 7 solution to the match-ending reveal truncation (plan §5.1 item 6, build spec §3.9). `SplitOrSteal` requests `AnnounceSeconds + SuspenseSeconds + RevealSeconds` — **9s production, 0.75s harness**, corrected 2026-09-24 from the original 6s/0.5s so the hold also covers a final-two contestant lost during Announce. The event timeout is unchanged at 26s. `RoundManager` honours the bounded hold under the documented invariants: the event deadline stays the hard upper bound, a completed `Run` pre-empts it, explicit `Stop` always wins, winner/no-winner evaluation follows the settled event lifecycle, and the client must not compensate by ignoring `Ended`. The rejected alternatives and why they fail are recorded in §3.9 so they are not re-proposed.
-6. Step 6 follow-ups L-2, L-3 and L-4 are all deferred (build spec §8.10). Do not let them creep into Step 7.
-7. Milestone 2 may not be called complete until every condition in build spec §8.8 is satisfied, each with named evidence.
+Session changelog (documentation closeout, 2026-09-24): aligned `PROJECT_STATUS.md`, `docs/MILESTONE_2_PLAN.md`, and `docs/MILESTONE_2_BUILD_SPEC.md` with the approved completion verdict and validation evidence. No game files or Studio instances were changed; no new tests were run for this documentation-only batch. Known items are listed above. Next step is Milestone 3 planning.

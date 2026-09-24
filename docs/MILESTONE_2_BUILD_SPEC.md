@@ -2,7 +2,9 @@
 
 Last updated: 2026-09-24
 
-Status: **Steps 1–6 implemented and committed at `73a805d`. Step 7 specified here and not started.** Sections 1–7 are the as-built contract for Steps 1–6; section 8 is the normative Step 7 contract added by the Step 7 reconciliation.
+Status: **Milestone 2 COMPLETE.** Steps 1–7 were implemented, validated, reviewed, and checkpointed through `dccb7ae`; `SplitOrSteal` is production-registered. The complete harness passed **69/69** in **371.110 seconds**. Harness-disabled production and real three-client, adversarial, disconnect, final-two, reset, and device-emulation validation satisfied §8.8. `PROJECT_STATUS.md` holds the final evidence and non-blocking observation limits.
+
+Sections 1–7 remain the as-built contract for Steps 1–6, and section 8 records the approved Step 7 contract and historical STOP gates. Imperative checkpoint language below is preserved as build history, not as pending work. Milestone 3 planning may add a shared `EventProtocol` input variant carrying a Vote-Off target; this is an additive extension, not a redesign of `RoundManager`, `EventRegistry`, or `EventNetService`.
 
 `docs/MILESTONE_2_PLAN.md` is the approved architecture — what to build and why. This document removes the ambiguity: exact values, exact types, exact signatures, exact copy, exact test assertions. Where the plan says "from config" or "shape-checked" or names a scenario without defining it, this document fills the hole so the implementer does not have to invent one.
 

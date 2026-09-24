@@ -2,7 +2,9 @@
 
 Last updated: 2026-09-24
 
-Status: **Approved architecture. Steps 1–6 implemented and committed at `73a805d`; Step 7 specified and not started.** Milestone 2 is **not** complete — the completion gate is build spec §8.8.
+Status: **Milestone 2 COMPLETE.** Steps 1–7 were implemented, validated, reviewed, and checkpointed through `dccb7ae`. `SplitOrSteal` is registered in production. The full harness passed **69/69** in **371.110 seconds**; harness-disabled production, real three-client, adversarial, disconnect, final-two, reset, and device-emulation validation satisfied the build spec §8.8 gate. `PROJECT_STATUS.md` records the evidence and non-blocking limits.
+
+The implementation-order and checkpoint language below is retained as the approved build history, not as outstanding work. Milestone 3 planning starts from this completed one-event reference slice; Vote-Off is expected to need an additive shared `EventProtocol` input variant carrying a target, without redesigning `RoundManager`, `EventRegistry`, or `EventNetService`.
 
 Read `AGENTS.md` for operating rules, `docs/MASTER_GAME_PLAN.md` for game design, `PROJECT_STATUS.md` for current build state, and **`docs/LORE_BIBLE.md` before writing any player-facing text** — it is authoritative for narrative canon. This document is the implementation contract for Milestone 2 only.
 
