@@ -470,7 +470,9 @@ Scenarios run on the accelerated profile from 5.2. Every scenario, including two
 
 ### Requires real multi-client Studio
 
-Start Server plus two or three real players. These cannot be faked in the harness. The harness automatically adds simulated contestants to reach `Config.Match.MinimumPlayers = 6` if fewer real players are present, so tests can run with 2–3 human testers + simulated roster fill.
+Start Server plus three real players — Participant A, Participant B, and non-selected Observer C. These cannot be faked in the harness.
+
+**Correction made at Step 7 reconciliation.** This section originally said the harness would add simulated contestants to reach `Config.Match.MinimumPlayers = 6` so 2–3 human testers would suffice. That is wrong for these items: simulated fill exists only in the harness bootstrap branch and is unreachable from the production path these tests must exercise. The approved procedure is instead a temporary, never-committed reduction of `Config.Match.MinimumPlayers` for the duration of the session, with the production value of 6 restored and verified before checkpointing. Build spec §8.8 is normative for the topology, the rules governing the temporary value, and the list of things that may **not** be weakened to make a test pass.
 
 1. Full remote round trip in both directions with real `Player` instances.
 2. **Privacy.** With client A having chosen, inspect client B — the choice must be absent from B's memory and from replicated state until `Revealed`. Repeat with the roles reversed.

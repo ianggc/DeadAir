@@ -856,12 +856,32 @@ Before Step 7 implementation begins, `PROJECT_STATUS.md` is corrected to state t
 
 **Deferred Step 6 validations that are now mandatory:** **all eleven** plan §9 multi-client items. Items 1, 3, 4 and 10 were the original step 7 checkpoint; items 2, 5, 6, 7, 8, 9 and 11 were deferred to the old step 8 and are no longer optional. Group C covers items 1–8, 10 and 11 — the real round trip, cross-client privacy, countdown agreement, simultaneous participant/observer rendering, real disconnects, the late joiner, mobile emulation, consecutive rounds with correct teardown, and the mutual-greed finale. Group D covers item 9, the exploit smoke test. Only genuinely impractical judgements stay manual: simultaneity is observed visually, and mobile ergonomics are judged by a human under device emulation.
 
-**Multi-client run procedure.** `Config.Match.MinimumPlayers` is 6, so two or three testers cannot start a production match, and the harness's simulated fill lives in the other bootstrap branch and is unreachable from production. Two approved procedures:
+**Multi-client run procedure — approved topology.** `Config.Match.MinimumPlayers` is 6, so a smaller group cannot start a production match, and the harness's simulated fill lives in the other bootstrap branch and is unreachable from production. The approved procedure is therefore:
 
-- **Full-fidelity run:** six real Studio clients (Start Server + 6 Players). Required for at least one complete match.
-- **Final-two work:** temporarily lower `Config.Match.MinimumPlayers` for the session and restore it before committing, exactly mirroring the established `EnableStudioHarness` procedure in 5.2. Reaching two contestants from six otherwise costs several full rounds across six windows.
+**Preferred topology: three real Studio clients**, where practical — Start Server + 3 Players:
 
-A Studio-only minimum-player override in `Config.Debug` is **not** approved: it would add production-path behaviour to dodge a test constraint.
+| Client | Role |
+| --- | --- |
+| **A** | selected Participant |
+| **B** | selected Participant |
+| **C** | non-selected Observer (in-match, and `Spectating` once eliminated) |
+
+Three clients is the smallest topology that exercises every distinct production role at once, which is what groups C and D actually need: two participants for privacy, simultaneous reveal and countdown agreement, and a third non-selected client for the observer view and the anonymity of `LockedCount`.
+
+**Temporary `Config.Match.MinimumPlayers` reduction.** To make the real production match path reachable at that topology, `Config.Match.MinimumPlayers` may be temporarily lowered for the duration of the Studio session, exactly mirroring the established `EnableStudioHarness` procedure in 5.2. Binding rules:
+
+1. It is **validation scaffolding only**. It does not change the production game requirement, which remains **6**.
+2. It **must never be committed**. Lower it, run the session, restore it.
+3. It must be **restored to 6 immediately after the test**, not at the end of the day and not at the next checkpoint.
+4. The final working tree must be **verified** to hold `MinimumPlayers = 6` before checkpointing — this is condition 7 of the gate above, and it is checked by reading the file, not by memory.
+
+**Nothing else may be weakened to make a test pass.** Specifically, and exhaustively: `SplitOrSteal.MinParticipants` stays 2; production event eligibility in `EventRegistry` is untouched; the final-two behaviour of 8.3 is untouched; `EventProtocol.ValidateInput` and the 8.7 validation ladder are untouched; and no other production gameplay rule is relaxed, disabled or special-cased for Studio. The player-count gate is the **only** thing this procedure is permitted to move, because it is a lobby-start threshold rather than a gameplay rule. If a matrix item appears to require weakening anything else, that is a finding to report, not a change to make.
+
+**Six real Studio clients are not required for Step 7 completion.** If the three-client topology plus the temporary reduction exercises the real production path and satisfies the group A–D matrix, Step 7's validation is complete. A six-client run remains available if Ian wants extra fidelity, and a full-count run is the honest way to observe fan-out across more than three clients — but the completion gate above is the gate, and it does not include a client count. Whatever count was actually used is recorded in the Milestone 2 completion notes, and any assertion that a smaller topology could not reach is listed there as a known limitation rather than implied to have passed.
+
+**Every mandatory assertion above still applies unchanged.** Reducing the player count changes who is in the lobby, not what must be proven: all eleven plan §9 items, the privacy and simultaneous-reveal STOP conditions of 8.9 gate 7, and the full 8.7 adversarial table remain required.
+
+A Studio-only minimum-player override baked into `Config.Debug` is **not** approved: a temporary edit that must be reverted is visible in `git status`, whereas a permanent debug branch is production-path behaviour that can silently ship.
 
 ### 8.9 Implementation order and STOP gates
 
