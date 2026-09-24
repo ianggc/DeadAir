@@ -274,14 +274,14 @@ Guard flag; clear `_choices`; broadcast `Ended`. Must tolerate a partially compl
 
 ### 5.1 Derived behaviours
 
-These follow from the locked decisions but were not stated verbatim. They are listed so they can be vetoed rather than discovered in code.
+These follow from the locked decisions but were not stated verbatim. They were listed so they could be vetoed rather than discovered in code. **All six are now settled:** items 1–5 were approved and shipped in Steps 5–6, and item 6 was approved by Ian on 2026-09-24 for Step 7. Treat them as binding, not provisional.
 
 1. **Early decision exit when a participant is lost.** If a selected contestant is no longer live, the outcome is already determined as Forfeit or NoContest, so the loop exits instead of burning the remainder of the 12 seconds. Derived from D-2 + D-3 + D-5. Without this the show sits in genuine dead air for up to twelve seconds after the outcome is fixed.
 2. **Re-validation at the end of Suspense.** Liveness is re-checked immediately before the reveal fires, so the revealed outcome always matches what is actually applied. A participant lost during the two-second suspense downgrades the outcome to Forfeit or NoContest. The transition is one-way — a departed contestant cannot return mid-event.
 3. **Forfeit hides the absent contestant's choice.** Direct consequence of D-2.
 4. **Reveal precedes elimination.** Technical necessity described above.
 5. **Announce-phase and post-decision input is rejected.** The 12-second window in D-6 is the decision window specifically.
-6. **The event keeps its terminal presentation when the match is already decided.** `RoundManager` stops polling an active event as soon as `#GetAliveIds() <= 1`, which would otherwise cancel Split or Steal roughly one 0.05s poll after its own eliminations land — truncating the reveal on exactly the rounds that decide a match, and suppressing the forfeit/no-contest reveal entirely at two contestants. The event therefore declares a bounded presentation hold that the manager honours before that early exit. Normative contract: build spec §3.9. Derived from D-6 (the reveal is an approved 4-second phase) plus the reveal-before-eliminate rule in 5.1.4. **Added at Step 7 reconciliation; open to veto.**
+6. **The event keeps its terminal presentation when the match is already decided.** `RoundManager` stops polling an active event as soon as `#GetAliveIds() <= 1`, which would otherwise cancel Split or Steal roughly one 0.05s poll after its own eliminations land — truncating the reveal on exactly the rounds that decide a match, and suppressing the forfeit/no-contest reveal entirely at two contestants. The event therefore declares a bounded presentation hold that the manager honours before that early exit. Normative contract: build spec §3.9. Derived from D-6 (the reveal is an approved 4-second phase) plus the reveal-before-eliminate rule in 5.1.4. **Added at Step 7 reconciliation and approved by Ian on 2026-09-24. `HoldPresentation` is the authoritative Step 7 solution and is binding, not optional.** `SplitOrSteal` requests `SuspenseSeconds + RevealSeconds`: **6s** in production (2 + 4) and **0.5s** under the harness profile (0.25 + 0.25).
 
 ### 5.2 Studio harness test profile
 
@@ -557,7 +557,7 @@ Locked by Ian on 2026-09-21. These are **Established**.
 
 **Presentation lifecycle (clarified and Established):** Announce → Decision → Suspense → Reveal → End. The server determines the result before the reveal, but no choice or result information reaches any client until the `Revealed` payload.
 
-Derived behaviours that follow from these decisions are listed in section 5.1 and remain open to veto.
+Derived behaviours that follow from these decisions are listed in section 5.1. All six are settled: 1–5 shipped in Steps 5–6, and 6 — the presentation hold — was approved on 2026-09-24.
 
 ---
 

@@ -366,7 +366,7 @@ Submissions before `AnnounceUntil` are still rejected, which is what keeps the A
 
 ### 3.9 The presentation hold — a decided match does not truncate the event's reveal
 
-**Added by the Step 7 reconciliation. Normative, not advisory.**
+**Added by the Step 7 reconciliation and approved by Ian on 2026-09-24. Normative, not advisory.** `HoldPresentation` is the authoritative Step 7 solution to this defect. The invariants below are binding, the rejected alternatives stay rejected, and the client must not compensate by ignoring `Ended`.
 
 **Root cause.** `RoundManager._runEvent`'s poll loop breaks as soon as `#self._players:GetAliveIds() <= 1`, and `_cleanup` then cancels the worker and broadcasts `Ended`. `SplitOrSteal.Run` broadcasts `Revealed`, applies eliminations, and only then waits out `RevealSeconds`. On any round that decides the match, the eliminations satisfy the break condition and `Ended` lands roughly one `Config.Match.ActivePollSeconds` (0.05s) after `Revealed`. Step 6 review reproduced this on a real client.
 
