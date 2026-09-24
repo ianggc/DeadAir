@@ -111,6 +111,10 @@ function SplitOrSteal.Start(self: Instance, context: Context)
 	self._decisionDeadline = self._announceUntil + profile.DecisionSeconds
 	self._phase = "Announce"
 	context.Net.OnInput(function(id, payload)
+		if payload.Action ~= "Choose" then
+			return
+		end
+
 		self:_submit(context, id, payload.Choice)
 	end, function(id)
 		return id == self._selected[1] or id == self._selected[2]

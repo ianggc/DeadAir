@@ -173,7 +173,7 @@ Input outside `[AnnounceUntil, VoteDeadline)` — and outside the runoff window 
 
 Each pass is independently reviewable and ends with the three static checks. Build spec §9 is authoritative for the gates and STOP conditions.
 
-1. **Protocol, copy, config.** No behaviour.
+1. **Protocol, copy, config, plus the minimal existing-consumer compatibility edits the protocol migration mechanically requires.** No Vote-Off behaviour.
 2. **Client generic extensions** C-1, C-2, C-3 and the Split-or-Steal refit. No Vote-Off yet.
 3. **`VoteOff` server module** plus its harness scenarios. **Unregistered.**
 4. **`VoteOffClient`** plus client bootstrap registration.

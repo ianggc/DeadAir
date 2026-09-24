@@ -1,6 +1,6 @@
 --!strict
 
--- Canonical Milestone 2 copy, transcribed from MILESTONE_2_BUILD_SPEC.md §4.
+-- Canonical event copy, transcribed from the approved milestone build specs.
 local EventCopy = {
 	SplitOrSteal = table.freeze({
 		Name = "Split or Steal",
@@ -28,6 +28,32 @@ local EventCopy = {
 		EliminationReasons = table.freeze({
 			SplitAgainstSteal = "Split or Steal — split against a steal",
 			MutualSteal = "Split or Steal — mutual steal",
+		}),
+	}),
+	VoteOff = table.freeze({
+		Name = "Vote-Off",
+		MartyLine = "Everyone gets one name. Not your own, and no one sees your ballot. Whoever collects the most votes is eliminated. Fifteen seconds. Choose carefully.",
+		MartyRunoffLine = "A tie. How democratic. Tied names only, ten seconds, same rules — and still not your own.",
+
+		Prompt = "Your ballot stays hidden until the reveal.",
+		WaitingOnVoters = "Waiting on the other ballots…",
+		Locked = "Every ballot is in.",
+		RunoffPrompt = "Runoff. Choose one of the tied names.",
+
+		Headline = "{count} on the ballot",
+		ObserverVoted0 = "No ballots yet.",
+		ObserverVotedSome = "{voted} of {total} have voted.",
+		ObserverVotedAll = "Every ballot is in.",
+		TallyRow = "{name} — {votes}",
+
+		Suspense = "Let's see whose name came up.",
+		Reveal = table.freeze({
+			VotedOut = "The votes are in, and they are not kind. {eliminated} is eliminated.",
+			ZeroVotes = "Not a single ballot. Nobody is eliminated — we'll move on.",
+			RunoffTie = "Still tied. No decision, so nobody is eliminated — we'll move on.",
+		}),
+		EliminationReasons = table.freeze({
+			VotedOut = "Vote-Off — voted out",
 		}),
 	}),
 }

@@ -262,7 +262,7 @@ Transcribe as written; do not paraphrase. **Codex must never invent, extend or a
 
 > Everyone gets one name. Not your own, and no one sees your ballot. Whoever collects the most votes is eliminated. Fifteen seconds. Choose carefully.
 
-**Marty's runoff line:**
+**Marty's runoff line (`MartyRunoffLine`):**
 
 > A tie. How democratic. Tied names only, ten seconds, same rules — and still not your own.
 
@@ -291,15 +291,17 @@ Transcribe as written; do not paraphrase. **Codex must never invent, extend or a
 
 | Case | Text |
 | --- | --- |
-| A contestant is voted out | `The votes are in, and they are not kind. {eliminated} is eliminated.` |
-| Zero valid votes (V-2) | `Not a single ballot. Nobody is eliminated — we'll move on.` |
-| Runoff ties again (V-3) | `Still tied. No decision, so nobody is eliminated — we'll move on.` |
+| `Reveal.VotedOut` — a contestant is voted out | `The votes are in, and they are not kind. {eliminated} is eliminated.` |
+| `Reveal.ZeroVotes` — zero valid votes (V-2) | `Not a single ballot. Nobody is eliminated — we'll move on.` |
+| `Reveal.RunoffTie` — runoff ties again (V-3) | `Still tied. No decision, so nobody is eliminated — we'll move on.` |
 
 **Elimination reason** (server-side, passed to `context.Eliminate`; reaches logs and `ParticipantSnapshot.EliminationReason`)
 
 | Case | Text |
 | --- | --- |
 | Voted out | `Vote-Off — voted out` |
+
+Key names were aligned to the Pass 1 implementation on 2026-09-24. No approved player-facing string changed; the owner-approved text of §4.1 stands exactly as approved.
 
 ### 4.2 Lore review notes
 
@@ -473,7 +475,7 @@ Every pass ends with `stylua --check src`, `selene src`, the pinned `luau-lsp` a
 
 | Pass | Work | Passes when | **STOP if** |
 | --- | --- | --- | --- |
-| **1** | `EventProtocol` additive types and the `ValidateInput` branch; `EventCopy.VoteOff` (only after owner copy approval); `GameConfig` `Events.VoteOff` and `Debug.VoteOff` | Static checks; **all 69 existing scenarios green and unchanged**; every malformed `Vote` shape rejected | the union cannot be expressed without iterating a client table, or without weakening the fresh-table rule |
+| **1** | `EventProtocol` additive types and the `ValidateInput` branch; `EventCopy.VoteOff` (only after owner copy approval); `GameConfig` `Events.VoteOff` and `Debug.VoteOff`. Plus the minimal existing-consumer edits the discriminated-union migration mechanically requires: a cross-action guard in each already-registered event handler before it reads an action-specific field, and static narrowing at any harness site that reads one. These are not scope expansion — Pass 1's own acceptance criterion requires static checks to pass, and §6 already assigns cross-action rejection to the receiving event's handler. Authorized files beyond the three shared ones: `src/server/Events/SplitOrSteal.luau` and `src/server/Debug/StudioTestHarness.luau`, for this purpose only. Still prohibited in Pass 1: any Vote-Off runtime implementation, `VoteOffClient`, production registration, router or `EventUi` generalisation, the `SplitOrStealClient` refit, and any protected-core change. Narrowing must come from a real runtime check — no casts — and no existing assertion may be removed or relaxed. | Static checks; **all 69 existing scenarios green and unchanged**; every malformed `Vote` shape rejected | the union cannot be expressed without iterating a client table, or without weakening the fresh-table rule — or if any consumer beyond those two files requires a change |
 | **2** | C-1, C-2, C-3 and the `SplitOrStealClient` refit | Static checks; **all 69 green**; a Studio check confirms Split or Steal client behaviour is functionally identical | any Split-or-Steal client regression, or the router retains any event-specific `Kind` or field name |
 | **3** | `VoteOff` server module plus its harness scenarios. **Unregistered** | All Vote-Off scenarios green inside `ScenarioTimeoutSeconds`; total scenario count recorded | **any change proves necessary to `RoundManager`, `EventRegistry`, `EventNetService` or `PlayerStateService`** — stop and report; the milestone thesis is in question |
 | **4** | `VoteOffClient` plus client bootstrap registration | Static checks; voter and observer render through the harness path; a runoff renders | a candidate list cannot render within the generalised `EventUi` |

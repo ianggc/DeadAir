@@ -28,6 +28,37 @@ debugSplitOrSteal.TimeoutSeconds = debugSplitOrSteal.AnnounceSeconds
 	+ debugSplitOrSteal.RevealSeconds
 	+ debugSplitOrSteal.TimeoutBufferSeconds
 
+local voteOff = {
+	MinParticipants = 5,
+	AnnounceSeconds = 3,
+	VoteSeconds = 15,
+	RunoffSeconds = 10,
+	SuspenseSeconds = 2,
+	RevealSeconds = 5,
+	TimeoutBufferSeconds = 5,
+}
+voteOff.TimeoutSeconds = voteOff.AnnounceSeconds
+	+ voteOff.VoteSeconds
+	+ voteOff.RunoffSeconds
+	+ voteOff.SuspenseSeconds
+	+ voteOff.RevealSeconds
+	+ voteOff.TimeoutBufferSeconds
+
+local debugVoteOff = {
+	AnnounceSeconds = 0.25,
+	VoteSeconds = 2,
+	RunoffSeconds = 1.5,
+	SuspenseSeconds = 0.25,
+	RevealSeconds = 0.25,
+	TimeoutBufferSeconds = 2.25,
+}
+debugVoteOff.TimeoutSeconds = debugVoteOff.AnnounceSeconds
+	+ debugVoteOff.VoteSeconds
+	+ debugVoteOff.RunoffSeconds
+	+ debugVoteOff.SuspenseSeconds
+	+ debugVoteOff.RevealSeconds
+	+ debugVoteOff.TimeoutBufferSeconds
+
 local GameConfig = {
 	Net = table.freeze({
 		MaxInputsPerSecond = 5,
@@ -39,6 +70,7 @@ local GameConfig = {
 	}),
 	Events = table.freeze({
 		SplitOrSteal = table.freeze(splitOrSteal),
+		VoteOff = table.freeze(voteOff),
 	}),
 	Match = table.freeze({
 		MinimumPlayers = 6,
@@ -69,6 +101,7 @@ local GameConfig = {
 	}),
 	Debug = table.freeze({
 		SplitOrSteal = table.freeze(debugSplitOrSteal),
+		VoteOff = table.freeze(debugVoteOff),
 		EnableStudioHarness = false,
 		Scenario = "All",
 		CountdownSeconds = 3,

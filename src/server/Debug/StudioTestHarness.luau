@@ -285,6 +285,7 @@ function scenarios.EventNetValidation()
 			net:_receive(player, payload)
 			local sanitized = received[#received]
 			assert(sanitized and sanitized ~= payload, "Input was not copied")
+			assert(sanitized.Action == "Choose", "Sanitized input changed action")
 			local fields = 0
 			for key in sanitized do
 				assert(key == "InstanceId" or key == "Action" or key == "Choice", "Unknown field reached handler")
