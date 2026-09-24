@@ -8,7 +8,9 @@ Mandatory companion documents:
 - `docs/MASTER_GAME_PLAN.md` — detailed game and systems design.
 - `PROJECT_STATUS.md` — current build state and next milestone.
 - `docs/MILESTONE_2_PLAN.md` — **mandatory for all Milestone 2 work.** The approved Split or Steal architecture, remote contract, lifecycle, test matrix, and implementation order.
-- `docs/MILESTONE_2_BUILD_SPEC.md` — **mandatory alongside the plan.** Exact config values, wire protocol, type signatures, approved player-facing copy, and test assertions. Where it and the plan disagree, the build spec wins; its §6 lists every correction and why.
+- `docs/MILESTONE_2_BUILD_SPEC.md` — **mandatory alongside the plan.** Exact config values, wire protocol, type signatures, approved player-facing copy, and test assertions. Where it and the plan disagree, the build spec wins; its §6 lists every correction and why. Milestone 2 is complete; a few of its statements carry in-place "superseded from Milestone 3" labels.
+- `docs/MILESTONE_3_PLAN.md` — **mandatory for all Milestone 3 work.** The approved Vote-Off architecture, product rules, pass structure, and completion gates.
+- `docs/MILESTONE_3_BUILD_SPEC.md` — **mandatory alongside the Milestone 3 plan.** Exact config values, protocol extensions, signatures, approved player-facing copy, test assertions, and the production-validation procedure. Where it and the plan disagree, the build spec wins.
 
 ## Project
 

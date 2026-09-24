@@ -9,6 +9,8 @@ This file is the fast session-context document.
 - `docs/MASTER_GAME_PLAN.md` — detailed game and systems design.
 - `docs/MILESTONE_2_PLAN.md` — **mandatory for Milestone 2 work.** Architecture.
 - `docs/MILESTONE_2_BUILD_SPEC.md` — **mandatory for Milestone 2 work.** Exact values, types, copy, and test assertions. Wins over the plan where they differ.
+- `docs/MILESTONE_3_PLAN.md` — **mandatory for Milestone 3 work.** Vote-Off architecture.
+- `docs/MILESTONE_3_BUILD_SPEC.md` — **mandatory for Milestone 3 work.** Exact values, types, copy, and test assertions. Wins over the plan where they differ.
 
 ## Current phase
 
@@ -234,5 +236,19 @@ Out of Milestone 2 scope: the other five events, Airtime, XP, levels, persistenc
 ## Next recommended action — Milestone 3 planning handoff
 
 Plan Milestone 3 from the completed Milestone 2 baseline; do not treat the other five launch events or later systems as already implemented. Vote-Off is expected to need an **additive shared `EventProtocol` input variant that carries a target**. Plan that protocol extension when Vote-Off is scoped; it does **not** require redesign of `RoundManager`, `EventRegistry`, or `EventNetService`. The carried items above remain visible for that planning pass.
+
+### Milestone 3 planning — architecture frozen, not implemented (2026-09-24)
+
+Milestone 3 is **Vote-Off — second production event / event-framework reusability proof**, approved from the completed Milestone 2 baseline `c4cbdd3`. Its authoritative documents are `docs/MILESTONE_3_PLAN.md` and `docs/MILESTONE_3_BUILD_SPEC.md`; no source has been written.
+
+Approved product decisions: abstention with no default or random target; zero votes means nobody is eliminated; exactly one 10-second runoff carrying the full tied set, all alive contestants voting, fresh ballots, no self-voting, and a clean end on a repeat tie; private voting with aggregate totals only at the reveal; production timings 3 / 15 / 2 / 5 / 10 plus a 5-second buffer for a derived `TimeoutSeconds` of **40**; large ties uncapped; definitive validation on **five real Studio clients** with `VoteOff.MinParticipants` never reduced. Exact player-facing copy is frozen in build spec §4 and was **owner-approved on 2026-09-24**.
+
+Expected shape: additive `EventProtocol` work (a `"Vote"` action carrying `TargetUserId`, a `Runoff` kind, an aggregate tally on `Revealed`), additive config and copy, a new server event, a new client module, three bounded generic client extensions, production registration, and tests. `RoundManager`, `EventRegistry`, `EventNetService` and `PlayerStateService` are expected to receive **zero changes**; if implementation appears to require one, Codex stops and returns the finding.
+
+Carried items: NEW-1 deferred (production `StageDelaySeconds` stays 0); **L-2 promoted and resolved** within the `EventUi` generalisation that Vote-Off concretely requires; L-3 and L-4 deferred; the two-splitters pacing limitation documented and unfixed. New constraint: **never run the Studio harness inside a real multi-client session**, because Studio test players use negative `UserId`s that collide with the harness's synthetic identity space — which matters more now that `TargetUserId` keys identity.
+
+Milestone 2 build spec §2.1, §7.1, §7.3 and §8.10 carry in-place **superseded-from-Milestone-3** labels. Milestone 2 history and behaviour are unchanged.
+
+Session changelog (Milestone 3 architecture freeze, 2026-09-24): created `docs/MILESTONE_3_PLAN.md` and `docs/MILESTONE_3_BUILD_SPEC.md`; labelled the four superseded Milestone 2 build-spec statements in place; recorded this planning entry. No `src/` file was changed, no protected core module was touched, no tests were run, and nothing was committed. Next step is owner approval of the Vote-Off copy in build spec §4, which is the only remaining gate before the Milestone 3 documents can be committed and implementation can begin.
 
 Session changelog (documentation closeout, 2026-09-24): aligned `PROJECT_STATUS.md`, `docs/MILESTONE_2_PLAN.md`, and `docs/MILESTONE_2_BUILD_SPEC.md` with the approved completion verdict and validation evidence. No game files or Studio instances were changed; no new tests were run for this documentation-only batch. Known items are listed above. Next step is Milestone 3 planning.

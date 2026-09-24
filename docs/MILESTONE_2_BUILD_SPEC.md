@@ -129,7 +129,7 @@ export type Header = {
 
 | Kind | Extra fields |
 | --- | --- |
-| `Started` | `Role: Role`, `Participants: { ParticipantCard }` (exactly 2, ordered by participant id so both clients agree), `AnnounceUntil: number`, `DecisionDeadline: number`, `MartyLine: string` |
+| `Started` | `Role: Role`, `Participants: { ParticipantCard }` (exactly 2 for Split or Steal, ordered by participant id so both clients agree — **superseded from Milestone 3: the array carries the event's candidate set of N; see MILESTONE_3_BUILD_SPEC §2.2**), `AnnounceUntil: number`, `DecisionDeadline: number`, `MartyLine: string` |
 | `Locked` | `LockedCount: number` (0–2) |
 | `Suspense` | `SuspenseUntil: number` |
 | `Revealed` | `Outcome: Outcome`, `Choices: { ChoiceRecord }?` (one record per selected contestant; **present only when `Outcome == "Resolved"`**), `AbsentUserIds: { number }`, `EliminatedUserIds: { number }`, `DisplayUntil: number` |
@@ -681,6 +681,8 @@ Rojo maps `src/client` to `StarterPlayer.StarterPlayerScripts.Client`, so `init.
 
 ### 7.1 `EventClientRouter` — generic, event-agnostic
 
+> **Superseded in part from Milestone 3.** The kind whitelist (`Locked`/`Suspense`/`Revealed`/`Ended`) and the `SuspenseUntil`/`DisplayUntil` field reads described below were correct for the Milestone 2 implementation. Milestone 3 replaces them with generic forwarding of any non-`Started` payload plus a module-supplied next deadline — see `MILESTONE_3_BUILD_SPEC` §5.1 and §5.2. Everything else in this section stands.
+
 Owns the single `EventState.OnClientEvent` connection for the whole session, the `{ [EventId] = module }` registry, `_activeInstanceId`, the active module, and the watchdog timer. It contains **no** Split-or-Steal logic, no GUI and no copy.
 
 | Input | Behaviour |
@@ -708,6 +710,8 @@ Owns the single `EventState.OnClientEvent` connection for the whole session, the
 **Reveal.** Read each contestant's choice by matching `record.UserId` against the cards from `Started`, never by array position (2.1).
 
 ### 7.3 `EventUi` — deliberately small
+
+> **Superseded from Milestone 3.** The surface below was correct for the Milestone 2 implementation, which had one consumer. Vote-Off is the concrete second consumer and requires caller-supplied labels and an N-row scrollable option list, so `SetParticipants`/`SetChoices`/`SetChoicesEnabled` become `SetHeadline`/`SetOptions`/`SetOptionsEnabled` and `EventUi` no longer imports any event copy — see `MILESTONE_3_BUILD_SPEC` §5.3. This is what resolves carried item L-2. Split or Steal's behaviour is unchanged.
 
 ```
 EventUi.new()                            -- ScreenGui, ResetOnSpawn = false, parented to PlayerGui
@@ -924,7 +928,7 @@ Every gate ends with `stylua --check src`, `selene src`, and the pinned Luau ana
 
 | ID | Issue | Disposition |
 | --- | --- | --- |
-| **L-2** | `EventUi` imports Split-or-Steal-specific copy for its button labels and card template | **DEFER to Milestone 3.** No production-correctness impact with one event. The approved §7.3 surface has no label parameter, so fixing it means changing an approved contract for a problem that does not exist until a second event forces it. |
+| **L-2** | `EventUi` imports Split-or-Steal-specific copy for its button labels and card template | **DEFER to Milestone 3** — *deferral discharged.* Milestone 3 promoted and resolves it inside C-3, because Vote-Off is the second consumer that the deferral anticipated. See `MILESTONE_3_BUILD_SPEC` §5.3. |
 | **L-3** | `EventUi.new()` yields through `WaitForChild("PlayerGui")`, allowing a theoretical boot-time overlapping-`Started` race | **DEFER.** It requires two `Started` payloads inside the client's boot-time `PlayerGui` wait. A joining player is not `InMatch` and receives nothing, so the earliest `Started` they can receive belongs to a later match, long after boot. Unreachable in practice. |
 | **L-4** | Forfeit rendering treats an unmatched `AbsentUserIds[1]` as contestant B | **DEFER.** Reachable only via a malformed server payload. The server builds `AbsentUserIds` exclusively from the two cards cached at selection, so an unmatched id cannot occur, and §2.3 deliberately declines client-side validation of server payloads. |
 
