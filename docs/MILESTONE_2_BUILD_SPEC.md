@@ -1,8 +1,8 @@
 # Dead Air — Milestone 2 Build Spec
 
-Last updated: 2026-09-21
+Last updated: 2026-09-23
 
-Status: **Specification. No code written. Input for implementation.**
+Status: **Steps 1–6 implemented and committed at `73a805d`. Step 7 specified here and not started.** Sections 1–7 are the as-built contract for Steps 1–6; section 8 is the normative Step 7 contract added by the Step 7 reconciliation.
 
 `docs/MILESTONE_2_PLAN.md` is the approved architecture — what to build and why. This document removes the ambiguity: exact values, exact types, exact signatures, exact copy, exact test assertions. Where the plan says "from config" or "shape-checked" or names a scenario without defining it, this document fills the hole so the implementer does not have to invent one.
 
@@ -55,6 +55,8 @@ All values below are final. `TimeoutSeconds` is **computed from its components i
 **Rule this implies:** a scenario that runs the full decision window must be single-match and should use as few rounds as its assertion needs. `SplitOrStealTimeout` verifies the D-1 default — one round proves it. Do not combine a full-window decision with `CompletedMatchCount`.
 
 `Config.Debug.ScenarioTimeoutSeconds` stays at **45**. Do not raise it.
+
+**Step 7 addition.** The §3.9 presentation hold costs at most `SuspenseSeconds + RevealSeconds` = **0.5s** per match under this profile, and only on the round that decides the match, because the hold is an upper bound that a completed `Run` pre-empts. Add 0.5s per match to the rows above; every permitted shape keeps its margin, and the prohibited last row stays prohibited for the same reason as before.
 
 ### 1.3 `GameConfig.Net`
 
@@ -264,7 +266,9 @@ At most one scope is registered at a time. `RegisterScope` while another is acti
 
 Never substitute one for the other. Gating outbound on `IsCancelled()` would make `Ended` undeliverable on every cancellation path; gating inbound on `IsActive()` would accept a contestant's choice after the event was cancelled.
 
-### 3.5 `EventContext` — seven additions
+### 3.5 `EventContext` — eight additions
+
+The first seven shipped in Steps 3–5. `HoldPresentation` is added by Step 7; its contract is §3.9.
 
 ```
 export type EventContext = {
@@ -287,6 +291,8 @@ export type EventContext = {
         Broadcast: (payload: any) -> (),
         OnInput: (handler: (participantId: string, payload: EventProtocol.InputPayload) -> (), isEligible: (participantId: string) -> boolean) -> (),
     },
+
+    HoldPresentation: (seconds: number) -> (),   -- Step 7; see 3.9
 }
 ```
 
@@ -312,7 +318,7 @@ function RoundManager.new(
 
 The sealed `Manager` type gains `_net: EventNetService.Service` and `_nextInstanceId: number`. **Both must be added to the `typeof(setmetatable({} :: { ... }, RoundManager))` field list or step 3 will not pass `luau-lsp`.**
 
-`EventToken` gains `InstanceId: string`.
+`EventToken` gains `InstanceId: string`, and at Step 7 also `HoldSeconds: number` (default `0`, written only by `context.HoldPresentation`; see 3.9).
 
 In `_runEvent`, **before** `token.Context` is handed to the event:
 1. Generate the instance id.
@@ -339,6 +345,8 @@ The return value keeps M1's semantics exactly: the `Cleanup` error when one occu
 
 Two call sites need updating for the new parameter: `StudioTestHarness.luau`'s `fixture()` function and `init.server.luau`'s server bootstrap.
 
+**Step 7 addition.** `_makeContext` also exposes `HoldPresentation`, and `_runEvent`'s poll loop honours the resulting hold before its `#GetAliveIds() <= 1` exit. The loop body and its four invariants are fixed in 3.9; nothing else in `_runEvent`, `_cleanup` or the state machine changes.
+
 ### 3.7 Construction
 
 `init.server.luau` has two mutually exclusive branches. The production branch constructs `EventNetService.new()` once and passes it to `RoundManager.new`. **The harness branch never reaches that code**, so the harness constructs its own single instance at module scope — not inside `fixture()` — and passes the same instance to every fixture's manager. See 6.1.
@@ -355,6 +363,79 @@ Two consequences for the implementation:
 - `Run` waits to the absolute `_announceUntil` rather than re-waiting `AnnounceSeconds`, so the phase the server keeps matches the one it advertised.
 
 Submissions before `AnnounceUntil` are still rejected, which is what keeps the Announce guard in scenario 18 meaningful.
+
+### 3.9 The presentation hold — a decided match does not truncate the event's reveal
+
+**Added by the Step 7 reconciliation. Normative, not advisory.**
+
+**Root cause.** `RoundManager._runEvent`'s poll loop breaks as soon as `#self._players:GetAliveIds() <= 1`, and `_cleanup` then cancels the worker and broadcasts `Ended`. `SplitOrSteal.Run` broadcasts `Revealed`, applies eliminations, and only then waits out `RevealSeconds`. On any round that decides the match, the eliminations satisfy the break condition and `Ended` lands roughly one `Config.Match.ActivePollSeconds` (0.05s) after `Revealed`. Step 6 review reproduced this on a real client.
+
+The same break also fires **before** the event resolves anything when the alive count drops for another reason. At exactly two contestants a disconnect leaves one alive, the manager cancels during the decision loop, and the survivor receives `Ended` with **no `Forfeit` reveal at all**. Both selected contestants disconnecting suppresses the `NoContest` reveal the same way, even though the eliminated/spectating audience is still `InMatch` and still receiving payloads.
+
+**Lifecycle ownership (normative).**
+
+- The **event** owns its own presentation lifecycle and declares how long its terminal presentation needs.
+- **`RoundManager`** owns orchestration: when an event may be stopped, and when the winner is evaluated. It never learns anything event-specific, and it enforces the bound.
+- **`PlayerStateService`** continues to own contestant state. Unchanged.
+- The **client** continues to obey authoritative event state. It tears down on `Ended` exactly as §7.1 requires. **Solving this on the client — by ignoring, delaying or overriding `Ended` — is prohibited.**
+
+**The rejected alternatives, recorded so they are not re-proposed.**
+
+| Alternative | Why it is rejected |
+| --- | --- |
+| Remove the `alive <= 1` early exit and let every event run to completion | `scenarios.ActiveDepartures` depends on it: its fixture removes every simulated participant and then deliberately waits out `Config.Debug.EventTimeoutSeconds`. Without the exit the event reaches its timeout, `token.Error` is set, and the match returns **`Aborted`** instead of `Winner`. The exit is a correct safety property — a decided match must not be held hostage by an event that keeps running. |
+| Delay `context.Eliminate` until after the reveal window | A `Stop` or timeout inside that window makes `context.Wait` return `false`, the event returns, and nothing is applied — clients would have seen an elimination the server never performed. It also reopens the liveness gap that derived behaviour 5.1.2 closes. |
+| Have `Ended` carry a client-side display hold | Leaves the server truth wrong (the event really was cancelled mid-reveal) and is the prohibited client-side solution in another form. |
+
+**Approved mechanism.** `EventContext` gains an eighth member:
+
+```
+HoldPresentation: (seconds: number) -> ()
+```
+
+- Non-yielding plain setter. Asserts `seconds` is a finite number `>= 0`. Writes `HoldSeconds` on the active `EventToken`; default `0`.
+- Called **once, in `Start`**, where the event has already resolved its timing profile. It is not scope-aware: it is meaningful only before cancellation, because deferring cancellation is exactly its purpose.
+- An event that never calls it keeps today's behaviour byte for byte.
+
+`RoundManager._runEvent`'s poll loop becomes:
+
+```lua
+local holdUntil: number? = nil
+while not done and self._running and not token.Error do
+    if #self._players:GetAliveIds() <= 1 then
+        if token.HoldSeconds <= 0 then break end
+        holdUntil = holdUntil
+            or math.min(workspace:GetServerTimeNow() + token.HoldSeconds, deadline or math.huge)
+        if workspace:GetServerTimeNow() >= holdUntil then break end
+    end
+    if deadline and workspace:GetServerTimeNow() >= deadline then
+        token.Error = "Event timed out: " .. definition.Id
+        break
+    end
+    task.wait(Config.Match.ActivePollSeconds)
+end
+```
+
+**Four invariants. All four are required; an implementation that drops any of them is wrong.**
+
+1. **Latched, not extended.** `holdUntil` is computed on first detection only, so a persistently decided match cannot ratchet the hold forward.
+2. **Clamped to the event deadline.** The hold can never reach `TimeoutSeconds`, so it can never convert a decided match into an `Aborted` result. The clamp is required; relying on the timeout check alone is not equivalent.
+3. **An upper bound, never a fixed delay.** A normal `Run` returns first, `done` flips, and the loop exits before the hold expires. The hold costs nothing on rounds that do not decide the match, because the break condition is never met.
+4. **`Stop` always wins.** `self._running` is evaluated every iteration, so shutdown, cancellation and recovery are never delayed by a hold. `token.Error` pre-empts it identically.
+
+**When `RoundManager` may stop or cancel an active event.** Exhaustively: `Stop`/shutdown (`self._running` false); a recorded `token.Error`, including an `Eliminate` callback failure; the event's own `TimeoutSeconds` deadline; the event finishing (`done`); or `#GetAliveIds() <= 1` **once any declared hold has expired or been clamped away**. There is no other early exit, and none may be added without amending this section.
+
+**When winner/no-winner evaluation occurs.** Unchanged and still exclusively in `_runMatch`: after `_runEvent` returns, the manager transitions to `CheckWinner` and reads `GetAliveIds()`. One alive is `Winner`, zero is `NoWinner`. The hold moves the instant of that evaluation later by at most `HoldSeconds`; it changes no outcome. `_runEvent`'s post-cleanup `SetSpectating` sweep is unchanged and only converts `Eliminated` records.
+
+**Value for `SplitOrSteal`.** In `Start`, after the profile is resolved:
+
+```
+context.HoldPresentation(profile.SuspenseSeconds + profile.RevealSeconds)
+```
+
+That is **6s** in production (2 + 4) and **0.5s** under the harness profile (0.25 + 0.25). Suspense + Reveal is the correct sum because it must cover both shapes: a post-elimination truncation needs `RevealSeconds`, and a final-two liveness loss needs the event's whole remaining lifecycle after its decision loop breaks, which is Suspense followed by Reveal. Both fit their budgets. The worst case is a liveness loss at the decision deadline, which latches the hold at its latest possible moment: production `3 + 12 + 6 = 21s` against a 26s timeout, harness `0.25 + 2 + 0.5 = 2.75s` plus the 0.5s `Debug.StageDelaySeconds` the deadline also covers = 3.25s against 5s. Invariant 2's clamp means even a misdeclared hold cannot breach either budget.
+
+**Timeout, error and cancellation behaviour is otherwise unchanged.** `Cleanup` still runs on every path, still broadcasts `Ended` while the outbound scope is active, and `ReleaseScope` still follows it (§4.2 of the plan). Zero-survivor and one-survivor outcomes keep their existing results and differ only in that the reveal which produced them is now actually visible.
 
 ---
 
@@ -465,7 +546,23 @@ Unchanged from `MILESTONE_2_PLAN.md` §9. The privacy check (item 2) and the exp
 
 **B — Studio single-client** (harness-driven, one real player): Participant `Started`; Observer `Started`; Spectating-Observer `Started`; Split submission; Steal submission; first local click disables further local submission; server `Locked` handling; `LockedCount` stays anonymous; `ObserverLocked0` renders without any `Locked` message; stale `InstanceId` ignored; unknown `EventId` ignored; a newer `Started` replaces the older UI; `Ended` teardown; **respawn does not tear down an active event**; countdown derives from `GetServerTimeNow`; countdown reaching zero resolves nothing; watchdog neutral state; a delayed `Revealed` recovers the normal Reveal; all four reveal combinations; one-disconnect forfeit; both-disconnect; `Choices` records read back by `UserId` on a real client; no connection accumulation across repeated rounds; mobile interaction sizing under device emulation; zero client errors or warnings in Output.
 
-**C — multi-client, genuinely required.** Privacy (inspect client B while A has chosen — the choice must be absent until `Revealed`); simultaneous reveal across clients; countdown agreement across clients; Participant and Observer rendering at once; real disconnect mid-decision. These remain plan §9 items 1–5 and are reachable only once step 7 registers the event.
+**C — multi-client, genuinely required.** Privacy (inspect client B while A has chosen — the choice must be absent until `Revealed`); simultaneous reveal across clients; countdown agreement across clients; Participant and Observer rendering at once; real disconnect mid-decision. These remain plan §9 items 1–5 and are reachable only once step 7 registers the event. §5.3 makes them mandatory before Milestone 2 may be called complete.
+
+### 5.3 Step 7 scenario specifications
+
+New harness scenarios for the §3.9 presentation hold and the §8.2 registration contract. All run on the accelerated profile; assertions are exact. The existing helpers `withCapturedState` and `stateMessage` supply the ordering evidence.
+
+| # | Scenario | Setup | Assertions |
+| --- | --- | --- | --- |
+| 29 | `EventHoldNotRequested` | A fixture event that never calls `HoldPresentation`, eliminating down to one alive and then waiting | The manager still breaks immediately at `alive <= 1`; `Cleanup` once; result `Winner`. Pins the behaviour `ActiveDepartures` depends on, so the §3.9 change cannot regress it |
+| 30 | `SplitOrStealFinalRevealHold` | Reduce to exactly 2 contestants; Split + Steal | `Revealed` is broadcast, and the `Ended` broadcast follows **no earlier than** `Config.Debug.SplitOrSteal.RevealSeconds` after it; result `Winner`, `WinnerId` = the stealer |
+| 31 | `SplitOrStealFinalForfeitReveal` | Exactly 2 contestants; remove one mid-decision | A `Revealed` with `Outcome == "Forfeit"` is broadcast **before** `Ended`; `EliminatedUserIds` empty; `AbsentUserIds` = the removed contestant's card id; result `Winner` = survivor. Without §3.9 no `Revealed` is broadcast at all |
+| 32 | `SplitOrStealFinalNoWinnerHold` | Exactly 2 contestants; both `Steal` | `Revealed` precedes `Ended` by at least the reveal duration; both eliminated; result `NoWinner` with `WinnerId` nil (D-7) |
+| 33 | `EventHoldRespectsTimeout` | A fixture declaring a hold longer than its `TimeoutSeconds`, decided early | The hold is clamped: the event ends at or before its deadline, the match does **not** return `Aborted` because of the hold, and no event stays active past `TimeoutSeconds` |
+| 34 | `EventHoldRespectsStop` | A fixture declaring a long hold; `Stop` during the hold | Cancellation is immediate, not deferred; `Cleanup` exactly once; `Ended` still broadcast; scope released afterwards |
+| 35 | `ProductionRegistrationContract` | A registry constructed **without** the harness flag | `Register(SplitOrSteal)` succeeds with `Id == "SplitOrSteal"`, `MinParticipants == 2`, `TimeoutSeconds == Config.Events.SplitOrSteal.TimeoutSeconds` and that value equal to its component sum; `Register(DebugEvent)` **fails**; `GetEligible(nil, 2)` includes `SplitOrSteal`; `GetEligible(nil, 1)` does not |
+
+Scenarios 30–32 are the regression net for §3.9 and must fail if the hold is removed. Assert the ordering and the elapsed gap between the captured `Revealed` and `Ended` payloads, not a wall-clock sleep.
 
 ---
 
@@ -498,11 +595,11 @@ This is a real consequence of the approved scope, not a defect to fix in Milesto
 
 ### 6.4 The sealed `Manager` type must be updated in the same step
 
-`RoundManager.Manager` is declared as `typeof(setmetatable({} :: { ...explicit field list... }, RoundManager))`. Adding `_net` and `_nextInstanceId` to the constructor without adding them to that list fails `luau-lsp analyze`. Same for `InstanceId` on `EventToken`. This is a two-line detail that will otherwise stall step 3.
+`RoundManager.Manager` is declared as `typeof(setmetatable({} :: { ...explicit field list... }, RoundManager))`. Adding `_net` and `_nextInstanceId` to the constructor without adding them to that list fails `luau-lsp analyze`. Same for `InstanceId` on `EventToken`. This is a two-line detail that will otherwise stall step 3. **The same trap applies at Step 7:** `HoldSeconds` must be added to the `EventToken` type, and `HoldPresentation` to `EventTypes.EventContext`, in the same edit that introduces them.
 
 ### 6.5 Implementation-order refinement
 
-The plan's order stands apart from one swap. Three notes:
+The plan's order stands apart from one swap. Three notes (Step 7 was later restructured as well — the plan's old steps 7 and 8 are merged, and §8.9 is now the authoritative Step 7 sequence):
 
 - Step 1 must now also pick nothing — all config values are fixed in section 1 of this document.
 - `EventCopy` becomes transcription from section 4 rather than authoring. The lore review has already happened.
@@ -546,6 +643,14 @@ Choices: { ChoiceRecord }?
 Self-describing, ordering-independent for identity, and built only from structures this experiment proved wire-safe. Positional `Choice`-only alignment was considered and **rejected**: it would have made a misordered `Participants` array silently misattribute choices, and identity is precisely what this field exists to convey.
 
 This supersedes the contingency floated in 6.6, which proposed exactly that positional form.
+
+### 6.8 A decided match truncated the event's own reveal
+
+**Found by the independent Step 6 review and settled during Step 7 reconciliation.**
+
+Reveal-before-eliminate (plan §5) was written to guarantee that the `Revealed` payload leaves the server before an elimination can cancel the event. It does that. What it does not do — and what the plan implied it did — is keep the payload *on screen*: `RoundManager` cancels the event about 0.05s after the eliminations land, `Cleanup` broadcasts `Ended`, and the compliant client tears down. Every match-deciding reveal, including the D-7 mutual-steal finale, was visible for roughly fifty milliseconds. At exactly two contestants, a disconnect suppressed the forfeit reveal entirely, because the manager cancelled before the event ever resolved.
+
+The correction is §3.9's bounded, event-declared presentation hold. It is not a client change, and the ordering rule is unchanged: delivery and display window are two separate guarantees and Milestone 2 now states both. Plan §5.1 records the new derived behaviour as item 6, and plan §5's reveal-before-eliminate paragraph was amended so it no longer claims ordering alone makes cancellation unobservable.
 
 ---
 
@@ -623,9 +728,174 @@ The client sends only `{ InstanceId, Action = "Choose", Choice }`. There is no c
 
 ---
 
-## 8. What this document does not decide
+## 8. Step 7 production integration contracts
+
+**Added by the Step 7 reconciliation against commit `73a805d`. Normative.** Step 7 connects the approved Step 5 server module and the approved Step 6 client slice through the real production path. Codex executes §8.9 in order and makes no architecture decisions of its own; anything this section does not settle is a question for Ian, not an implementation choice.
+
+### 8.1 Exact scope
+
+**In scope.** The §3.9 lifecycle correction and its scenarios; production registration of `SplitOrSteal` in `init.server.luau`; the first real end-to-end path (selection → `Started` → client input → `Locked`/`Suspense`/`Revealed`/`Ended` → eliminations → `CheckWinner`); the final-two outcome and disconnect contracts; the deferred multi-client matrix; the adversarial-input pass; the Milestone 2 completion record.
+
+**Out of scope, unchanged from §1 of the plan.** The other five events, Airtime, XP, levels, persistence, cosmetics, shop, inventory, power-ups, Marty's Mercy, paid revive, monetization, the match HUD, the spectator camera, Marty voice/audio, map or environment work, any UI redesign or Figma-driven visual pass, and unrelated cleanup. Step 7 integrates **one** event.
+
+**No `default.project.json` change is required**; the remotes have existed since step 1.
+
+### 8.2 `SplitOrSteal` production registration contract
+
+The production branch of `src/server/init.server.luau` requires the module and registers it on the existing registry. The comment `-- Real events are deliberately absent from Milestone 1.` is replaced. Nothing else in that file changes.
+
+| Property | Required value | Why it holds |
+| --- | --- | --- |
+| `Id` | `"SplitOrSteal"` | Non-empty and unique; becomes `Header.EventId`, which `EventClientRouter` keys its registry on. The client's registry key must match this string exactly. |
+| `MinParticipants` | `2`, from `Config.Events.SplitOrSteal.MinParticipants` | Passes the `>= 1` assert. D-7 preserved. |
+| `StudioOnly` | absent (`nil`) | It is a production event, so it must pass `assert(not StudioOnly or IsStudioHarness())`. |
+| Production `TimeoutSeconds` | `Config.Events.SplitOrSteal.TimeoutSeconds` = **26**, written as the component sum, never a literal | Satisfies "production events require `TimeoutSeconds`" and the finite-and-positive assert. |
+| Debug timeout | Unchanged. The harness registers its **own** wrapper definitions carrying `Config.Debug.SplitOrSteal.TimeoutSeconds` (5s); production registration must not consult the debug block at all | Keeps 1.2's profile isolation intact. |
+| `TestProfile` | `false` in production, because `RoundManager.new` reads `registry:IsStudioHarness()` and the production registry is constructed with no flag | `SplitOrStealProfileIsolation` already pins this; the production D-6 timings are selected. |
+| Factory | `Create` returns a fresh instance per event; non-yielding, `immediate()`-wrapped by the manager | Unchanged from step 5. |
+| Dependency injection | `EventNetService.new()` is constructed **once** and injected into the single `RoundManager`. The module-level `constructed` guard must not be weakened | Plan §4.1. |
+| Eligibility | `GetEligible` requires `participantCount >= MinParticipants` | Selectable from 2 contestants upward. |
+| **Final-two eligibility** | At exactly 2 alive, `2 >= 2` is true, so Split or Steal **is** legitimately selectable | D-7. Do not add a guard against it. |
+| No-repeat interaction | With one registered event, round 2 onward finds `#eligible == 0` and falls back to the previous definition | The approved sole-eligible repeat. Not a bug, and not to be "fixed" in Step 7. |
+| Random selection | Production `RoundManager` uses an unseeded `Random.new()`; the event picks two distinct ids uniformly | D-9, no recent-selection weighting. |
+| **DebugEvent production exclusion** | `DebugEvent` must never be required or registered by the production branch, and `EventRegistry.Register` independently rejects `StudioOnly` definitions outside the harness | Two independent barriers. **Keep both**; scenario 35 asserts the second. |
+
+### 8.3 Final-two outcome contract
+
+Evaluated in `_runMatch` after `_runEvent` returns and the manager transitions to `CheckWinner`.
+
+| Final-two outcome | Eliminations | Alive after | Match result |
+| --- | --- | --- | --- |
+| Split + Split | none | 2 | **No result. The match continues.** `_runMatch` loops, `_runEvent` selects again, and the sole-eligible fallback repeats Split or Steal. A winner must **not** be declared here. |
+| Split + Steal | the splitter | 1 | `Winner`, `WinnerId` = the stealer |
+| Steal + Split | the splitter | 1 | `Winner`, `WinnerId` = the stealer — the truth table is order-independent |
+| Steal + Steal | both | 0 | `NoWinner`, `WinnerId` nil. Intentional under D-7; not an error path |
+
+With §3.9 in force each of these is preceded by a `Revealed` that is actually displayed for its approved duration.
+
+**Known Milestone 2 limitation, no code change.** With one registered event, two contestants who keep choosing Split produce a match that cannot end. §6.3 identified this; Step 7 makes it production-reachable. It resolves itself once more events exist. A round cap, forced resolution or sudden-death rule would be new gameplay and requires Ian's approval — Step 7 must not invent one. Record it in the Milestone 2 completion notes.
+
+### 8.4 Final-two disconnect semantics
+
+Unchanged from the approved D-2/D-3 semantics; Step 7 only makes them visible.
+
+| Case | Server behaviour | Match result |
+| --- | --- | --- |
+| One of the final two disconnects | `PlayerRemoving` → `RemovePlayer` → `RemoveParticipant` deletes the record, so the id leaves `GetAliveIds` and `GetInMatchIds`. The decision loop breaks on liveness, `_resolve` returns `Forfeit`, `AbsentUserIds` comes from the card **cached at selection**, `EliminatedUserIds` is empty, and the locked choice is not honoured | `Winner` = the survivor, who now actually sees the forfeit reveal (§3.9) |
+| Both of the final two disconnect | `NoContest`, no eliminations. The eliminated/spectating audience is still `InMatch` and still receives the reveal | `NoWinner` |
+| Disconnect during Suspense | Derived behaviour 5.1.2 re-resolves before the reveal, so the revealed outcome always equals what is applied | As above |
+
+### 8.5 Event lifecycle ordering — normative production sequence
+
+Codex must preserve this order exactly. Any change that lets `Ended` precede the end of the reveal window reintroduces the §6.8 defect.
+
+```
+RoundManager._runEvent
+  ├─ RegisterScope, build context, Start(context)          [non-yielding]
+  │    └─ select 2 → cache cards → HoldPresentation(Suspense+Reveal) → OnInput → per-player Started
+  ├─ Run(context)                                          [yielding]
+  │    ├─ wait to absolute AnnounceUntil
+  │    ├─ DECISION until both locked, liveness lost, or DecisionDeadline
+  │    ├─ resolve → Broadcast(Suspense) → wait → re-resolve
+  │    ├─ Broadcast(Revealed)          ← ALWAYS before any elimination
+  │    ├─ context.Eliminate(...)       ← may make the match decided
+  │    └─ context.Wait(RevealSeconds)  ← protected by the §3.9 hold
+  └─ poll loop exits on: done | Stop | token.Error | timeout | (alive<=1 AND hold expired)
+       ├─ _cleanup: token.Cancelled = true → cancel worker → Cleanup(context) → Broadcast(Ended)
+       └─ ReleaseScope
+  → SetSpectating sweep → EventEnding → CheckWinner → Winner / NoWinner / continue
+```
+
+Two orderings are load-bearing and must both survive: `Revealed` **before** `Eliminate` (delivery), and `Ended` **after** the reveal window (display).
+
+### 8.6 Cleanup and scope contract — preserved unchanged
+
+- Cancellation stops inbound dispatch immediately via `IsCancelled()`; outbound `SendTo`/`Broadcast` remain available until `ReleaseScope`.
+- `Cleanup` is idempotent behind its guard flag, must not yield, and tolerates a partially completed `Start`.
+- `Ended` is broadcast from inside `Cleanup`, while the scope is still registered — the deliberate asymmetry of plan §4.2.
+- `ReleaseScope` runs after `Cleanup` returns, after which outbound calls no-op and the rate-limit buckets are cleared.
+- `Ended` reaches clients on **every** path: normal completion, decided-match exit after the hold, timeout, `Stop`/shutdown, an event error, and recovery.
+- No event can remain active indefinitely: `TimeoutSeconds` bounds `Start` + stage delay + `Run`, and the §3.9 hold is clamped strictly inside it.
+- Failure recovery is unchanged: a timeout or error still aborts the match, cleans up, resets both services, and returns to `WaitingForPlayers`.
+
+### 8.7 Security and adversarial-input requirements
+
+**No `EventProtocol` or `EventNetService` redesign.** §7.6 stands: the client sends only `{ InstanceId, Action = "Choose", Choice }`, and `ValidateInput` reads exactly those three keys and returns a fresh sanitized table. What changes at Step 7 is reachability — before registration no scope was ever registered in production, so all inbound traffic died at ladder step 3. The server retains sole ownership of authenticated identity, participant identity, selected eligibility, active scope, `InstanceId`, the decision window, duplicate rejection, the outcome and eliminations.
+
+Every case below must be re-verified live from a real client console before Milestone 2 closes:
+
+| Input | Required result |
+| --- | --- |
+| Extra `Target`, `Outcome`, or any unknown field (including an Instance) | Stripped by the validator; the submission is still counted as that participant's own valid choice; the extra reaches no event logic and grants no capability |
+| Fake `UserId` | Not expressible; identity comes from the authenticated `Player` argument |
+| Fake timer or deadline | Not expressible; the server compares its own `workspace:GetServerTimeNow()` against `AnnounceUntil`/`DecisionDeadline` |
+| Stale `InstanceId` | Rejected at ladder step 4 |
+| Wrong `Action` | Rejected |
+| Malformed `Choice` (wrong case, wrong type, Instance) | Rejected |
+| Observer attempting to choose | Rejected by the event-supplied eligibility predicate |
+| Non-selected alive contestant attempting to choose | Rejected by the same predicate plus the `InMatch` and `Alive`/`Revived` re-check |
+| Duplicate valid input | Rejected; the first valid choice stands (D-8) |
+| Spam burst | Excess dropped by the per-`Player` token bucket; the connection survives and a later legitimate submission works |
+
+Every rejection stays silent: no error, no reply, no probe channel.
+
+### 8.8 Documentation and Milestone 2 completion gate
+
+**`PROJECT_STATUS.md` may not describe Milestone 2 as complete until all of the following are true**, and each claim must name how it was verified:
+
+1. `stylua --check src`, `selene src`, and the pinned `luau-lsp` analysis all pass on the final tree.
+2. The full harness suite passes with **zero** failures, including scenarios 29–35, and the measured runtime is recorded.
+3. `SplitOrSteal` is registered in the production branch, and a harness-disabled Play session boots cleanly with it registered.
+4. Group B (single-client) is complete with Output free of project errors and warnings.
+5. Group C (multi-client) is complete, **including privacy and simultaneous reveal**, which may no longer be deferred.
+6. Group D (adversarial) is complete with no input having any trusted effect.
+7. `Config.Debug.EnableStudioHarness` is `false` and `Config.Match.MinimumPlayers` is `6` in the committed tree.
+8. Anything still unverified is listed explicitly as a known limitation rather than implied to be working.
+
+Before Step 7 implementation begins, `PROJECT_STATUS.md` is corrected to state that Steps 1–6 are implemented and committed at `73a805d` and Step 7 has not started. During Step 7 no further documentation changes are made beyond the session changelog required by AGENTS rule 9.
+
+**Deferred Step 6 validations that are now mandatory:** **all eleven** plan §9 multi-client items. Items 1, 3, 4 and 10 were the original step 7 checkpoint; items 2, 5, 6, 7, 8, 9 and 11 were deferred to the old step 8 and are no longer optional. Group C covers items 1–8, 10 and 11 — the real round trip, cross-client privacy, countdown agreement, simultaneous participant/observer rendering, real disconnects, the late joiner, mobile emulation, consecutive rounds with correct teardown, and the mutual-greed finale. Group D covers item 9, the exploit smoke test. Only genuinely impractical judgements stay manual: simultaneity is observed visually, and mobile ergonomics are judged by a human under device emulation.
+
+**Multi-client run procedure.** `Config.Match.MinimumPlayers` is 6, so two or three testers cannot start a production match, and the harness's simulated fill lives in the other bootstrap branch and is unreachable from production. Two approved procedures:
+
+- **Full-fidelity run:** six real Studio clients (Start Server + 6 Players). Required for at least one complete match.
+- **Final-two work:** temporarily lower `Config.Match.MinimumPlayers` for the session and restore it before committing, exactly mirroring the established `EnableStudioHarness` procedure in 5.2. Reaching two contestants from six otherwise costs several full rounds across six windows.
+
+A Studio-only minimum-player override in `Config.Debug` is **not** approved: it would add production-path behaviour to dodge a test constraint.
+
+### 8.9 Implementation order and STOP gates
+
+Every gate ends with `stylua --check src`, `selene src`, and the pinned Luau analysis. **At a STOP condition Codex halts and reports; it does not continue to the next gate or improvise a fix to the contract.**
+
+| Gate | Work | Passes when | **STOP if** |
+| --- | --- | --- | --- |
+| 1 | `EventTypes`: add `HoldPresentation` to `EventContext` and document it in the header contract comment | Static checks pass | the signature or the non-yield rule cannot be honoured as written |
+| 2 | `RoundManager`: `EventToken.HoldSeconds`, the `_makeContext` setter, and the §3.9 poll loop with all four invariants. **No registration yet** | Static checks; **all 61 existing scenarios green and unchanged** | any of the 61 regresses — watch `ActiveDepartures`, `ZeroSurvivors`, `Timeout`, `StopDuringEvent`, `StopDuringFinalElimination` |
+| 3 | `SplitOrSteal.Start` calls `HoldPresentation(profile.SuspenseSeconds + profile.RevealSeconds)` | Static checks; every existing Split-or-Steal scenario green | any scenario exceeds `ScenarioTimeoutSeconds` |
+| 4 | Scenarios 29–35 (§5.3) | Full suite green at 68; runtime recorded | any new scenario fails, or the suite no longer fits `ScenarioTimeoutSeconds` without raising it. **Safe stopping point: the lifecycle correction is complete and proven with the event still unregistered** |
+| 5 | Register `SplitOrSteal` in the production branch of `init.server.luau` | Static checks; full suite green; a harness-disabled Play session boots with the event registered, runs no harness, and waits below six players | the production boot warns or errors, or `DebugEvent` becomes selectable in production |
+| 6 | Group B single-client pass through the production path | Group B complete; Output clean | any project error or warning, or any GUI/connection accumulation across rounds |
+| 7 | Group C multi-client pass using an §8.8 procedure | Plan §9 items 1–8, 10 and 11 observed and recorded | **privacy or simultaneous reveal fails.** That is a correctness and security failure, not polish — stop immediately |
+| 8 | Group D adversarial pass from a real client console | Every §8.7 row behaves as required and the legitimate flow still works afterwards | any forged or extra field has a trusted effect, or any server error is raised |
+| 9 | Final static checks, full suite, `PROJECT_STATUS.md` completion record; confirm both test flags restored | §8.8's eight conditions are all satisfied | any temporary test flag remains set in the tree |
+
+### 8.10 Step 6 follow-up disposition
+
+| ID | Issue | Disposition |
+| --- | --- | --- |
+| **L-2** | `EventUi` imports Split-or-Steal-specific copy for its button labels and card template | **DEFER to Milestone 3.** No production-correctness impact with one event. The approved §7.3 surface has no label parameter, so fixing it means changing an approved contract for a problem that does not exist until a second event forces it. |
+| **L-3** | `EventUi.new()` yields through `WaitForChild("PlayerGui")`, allowing a theoretical boot-time overlapping-`Started` race | **DEFER.** It requires two `Started` payloads inside the client's boot-time `PlayerGui` wait. A joining player is not `InMatch` and receives nothing, so the earliest `Started` they can receive belongs to a later match, long after boot. Unreachable in practice. |
+| **L-4** | Forfeit rendering treats an unmatched `AbsentUserIds[1]` as contestant B | **DEFER.** Reachable only via a malformed server payload. The server builds `AbsentUserIds` exclusively from the two cards cached at selection, so an unmatched id cannot occur, and §2.3 deliberately declines client-side validation of server payloads. |
+
+None of the three is fixed in Step 7. **Codex must not silently fix them**; touching them is out of scope and will be treated as scope creep in review.
+
+---
+
+## 9. What this document does not decide
 
 - Anything in `LORE_BIBLE.md` §14's BLACK BOX register, or its TBD items.
 - Visual design, layout, colour, or animation for the client UI. Sections 4 and 7 fix the words and the behaviour, not the presentation.
-- Whether a round cap or pacing fallback should exist (6.3).
+- Whether a round cap or pacing fallback should exist (6.3, 8.3). Step 7 documents the limitation and changes no gameplay.
+- Whether the Step 6 follow-ups L-2, L-3 and L-4 are ever fixed — 8.10 defers all three, it does not schedule them.
+- End-of-match presentation. With `StageDelaySeconds` at 0 and no match HUD in Milestone 2, `MatchEnding` → `Reset` is instantaneous and invisible to clients. The HUD is Milestone 3 scope.
 - Milestone 3 scope of any kind.

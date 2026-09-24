@@ -1,8 +1,8 @@
 # Dead Air — Milestone 2 Architecture Plan
 
-Last updated: 2026-09-21
+Last updated: 2026-09-23
 
-Status: **Approved architecture direction. Not implemented.**
+Status: **Approved architecture. Steps 1–6 implemented and committed at `73a805d`; Step 7 specified and not started.** Milestone 2 is **not** complete — the completion gate is build spec §8.8.
 
 Read `AGENTS.md` for operating rules, `docs/MASTER_GAME_PLAN.md` for game design, `PROJECT_STATUS.md` for current build state, and **`docs/LORE_BIBLE.md` before writing any player-facing text** — it is authoritative for narrative canon. This document is the implementation contract for Milestone 2 only.
 
@@ -166,7 +166,7 @@ A scope carries **both** predicates. They are not interchangeable, and each dire
 
 | Predicate | True when | Gates | Used by |
 | --- | --- | --- | --- |
-| `IsCancelled()` | the event token is cancelled — stop, timeout, alive ≤ 1, recovery, or a newer event | **inbound** `EventInput` dispatch (ladder step 3) | `EventNetService.OnServerEvent` |
+| `IsCancelled()` | the event token is cancelled — stop, timeout, alive ≤ 1 (after any declared presentation hold, build spec §3.9), recovery, or a newer event | **inbound** `EventInput` dispatch (ladder step 3) | `EventNetService.OnServerEvent` |
 | `IsActive()` | the scope is registered and `ReleaseScope` has not yet run | **outbound** `SendTo` / `Broadcast` | `context.Net.SendTo`, `context.Net.Broadcast` |
 
 They deliberately disagree during one window: between `token.Cancelled = true` and `ReleaseScope`, `IsCancelled()` is true while `IsActive()` is still true. That window **is** `Cleanup`, and the asymmetry is the point — a cancelled event must no longer *accept* a contestant's choice, but must still be able to *tell* clients the event ended. Without it, `Ended` could never be delivered on any cancellation path and every client would sit on the router watchdog until the next `Started`.
@@ -238,7 +238,9 @@ Input submitted during Announce is rejected — the decision window has not open
 
 `context.Wait` returning `false` is the cancellation path. The event returns immediately and applies nothing. Cancellation before the reveal therefore produces **zero eliminations**.
 
-**Reveal-before-eliminate is mandatory, not stylistic.** Milestone 1's `_runEvent` breaks its poll loop the instant `#GetAliveIds() <= 1` and cancels the worker. Under D-7, Steal+Steal at exactly two contestants remaining drops the match to zero alive; at three contestants it drops to one. In both cases the event can be cancelled the moment the elimination lands. Firing the reveal first makes that unobservable to players.
+**Reveal-before-eliminate is mandatory, not stylistic.** Milestone 1's `_runEvent` breaks its poll loop the instant `#GetAliveIds() <= 1` and cancels the worker. Under D-7, Steal+Steal at exactly two contestants remaining drops the match to zero alive; at three contestants it drops to one. In both cases the event can be cancelled the moment the elimination lands. Firing the reveal first is what guarantees the payload has already left the server.
+
+Ordering alone is necessary but **not sufficient**, which Step 6 review proved on a real client: the payload arrives, and `Ended` follows roughly one 0.05s poll later, so the reveal is visible for about fifty milliseconds. The presentation hold of 5.1.6 and build spec §3.9 is the other half of the fix. Keep both — the ordering guarantees delivery, the hold guarantees the display window.
 
 #### Resolution algorithm
 
@@ -279,6 +281,7 @@ These follow from the locked decisions but were not stated verbatim. They are li
 3. **Forfeit hides the absent contestant's choice.** Direct consequence of D-2.
 4. **Reveal precedes elimination.** Technical necessity described above.
 5. **Announce-phase and post-decision input is rejected.** The 12-second window in D-6 is the decision window specifically.
+6. **The event keeps its terminal presentation when the match is already decided.** `RoundManager` stops polling an active event as soon as `#GetAliveIds() <= 1`, which would otherwise cancel Split or Steal roughly one 0.05s poll after its own eliminations land — truncating the reveal on exactly the rounds that decide a match, and suppressing the forfeit/no-contest reveal entirely at two contestants. The event therefore declares a bounded presentation hold that the manager honours before that early exit. Normative contract: build spec §3.9. Derived from D-6 (the reveal is an approved 4-second phase) plus the reveal-before-eliminate rule in 5.1.4. **Added at Step 7 reconciliation; open to veto.**
 
 ### 5.2 Studio harness test profile
 
@@ -359,7 +362,9 @@ Eliminated contestants are `Spectating` and remain `InMatch`, so they receive th
 
 Each change is justified by a concrete Split or Steal requirement. Nothing else is touched.
 
-### `EventContext` — seven additions
+### `EventContext` — eight additions
+
+The first seven were approved before Step 1. `HoldPresentation` was added by the Step 7 reconciliation; nothing else about the context changed.
 
 | Addition | Why it is required |
 | --- | --- |
@@ -370,8 +375,9 @@ Each change is justified by a concrete Split or Steal requirement. Nothing else 
 | `GetCard(id) -> ParticipantCard?` | The protocol identifies contestants numerically, and the event has no other way to turn a participant id into a `UserId`/`DisplayName` pair. Making this the single conversion is what keeps `Started.Participants`, the `Revealed.Choices` keys, `EliminatedUserIds`, and `AbsentUserIds` consistent — and is what removed the simulated-contestant id collision (build spec §6.6). |
 | `Net: { SendTo, Broadcast, OnInput }` | The event has no way to reach a client today. Scoping this through the context rather than requiring a service directly lets the manager auto-stamp the instance token, no-op every outbound call once the scope is released, and release the handler in `_cleanup` — which is exactly what makes the lifecycle safe. `OnInput` wraps the handler in `RoundManager`'s local `immediate()` before registering it with the net service. |
 | `TestProfile: boolean` | Lets an event choose accelerated harness timings without a second definition. Set by `RoundManager.new` from `registry:IsStudioHarness()`, which already requires both `RunService:IsStudio()` and `Config.Debug.EnableStudioHarness`. Required by 5.2; mirrors how the manager already picks `_countdownSeconds` and `_stageSeconds`. |
+| `HoldPresentation(seconds) -> ()` | The manager cancels an active event the moment `#GetAliveIds() <= 1`, so an event that eliminates its way to a decided match loses its own reveal. The event is the only party that knows how long its terminal presentation needs, and — because it reads a profile — the only party that knows the right number in both the production and harness profiles. Declaring it once in `Start` lets the manager grant a bounded grace without learning anything event-specific. Non-yielding setter; latched and clamped by the manager. Required by 5.1.6; normative contract in build spec §3.9. |
 
-`Random`, `GetPlayer`, `GetParticipantId`, and `Net` are scope-aware, and the two directions part ways at cancellation (§4.2). On cancellation, `OnInput` dispatch stops immediately, matching the existing behaviour where `GetAliveIds` returns `{}`. Outbound `SendTo` and `Broadcast` keep working until `ReleaseScope` runs after `Cleanup`, so a cancelled event can still deliver `Ended`. `TestProfile` is a constant for the lifetime of the manager.
+`Random`, `GetPlayer`, `GetParticipantId`, and `Net` are scope-aware, and the two directions part ways at cancellation (§4.2). On cancellation, `OnInput` dispatch stops immediately, matching the existing behaviour where `GetAliveIds` returns `{}`. Outbound `SendTo` and `Broadcast` keep working until `ReleaseScope` runs after `Cleanup`, so a cancelled event can still deliver `Ended`. `TestProfile` is a constant for the lifetime of the manager. `HoldPresentation` is not scope-aware: it writes a per-event-token number and is meaningful only before cancellation, because cancellation is precisely what it exists to defer.
 
 `GetInMatchIds` is scope-aware in the same way as `GetAliveIds`: it returns `{}` once the token is cancelled. `Net.Broadcast` derives its audience inside the manager gated on `IsActive()`, so `Ended` still reaches clients during `Cleanup`. `GetCard` is scope-aware like `GetPlayer` and returns `nil` once cancelled.
 
@@ -385,13 +391,15 @@ Simulated contestants have no `Player` and so need a numeric identity of their o
 
 **The `Player` instance must not be added to `ParticipantSnapshot`.** That type is shared and is cloned into snapshots; a live Instance reference does not belong there.
 
-### `RoundManager` — three surgical edits
+### `RoundManager` — three surgical edits, plus one at Step 7
 
-Accept `net` as an injected dependency so the harness can pass a stub; generate an `InstanceId` per event token; extend `_makeContext`; release the net scope in `_cleanup`. The state machine, recovery, timeout, and cancellation logic are untouched.
+Steps 3–5: accept `net` as an injected dependency so the harness can pass a stub; generate an `InstanceId` per event token; extend `_makeContext`; release the net scope in `_cleanup`.
+
+Step 7 adds exactly one more: the `#GetAliveIds() <= 1` early exit in `_runEvent`'s poll loop honours a bounded, event-declared presentation hold before it breaks (build spec §3.9). The state machine, recovery, timeout, stop and cancellation logic are otherwise untouched, and the hold is clamped so it can never defer the timeout.
 
 ### No changes required
 
-`EventRegistry`, `MatchStateService`, the `GameTypes` match types, the transition graph, and the recovery path are sufficient as written. The Milestone 1 timeout and cancellation contracts need no modification.
+`EventRegistry`, `MatchStateService`, the `GameTypes` match types, the transition graph, and the recovery path are sufficient as written. The Milestone 1 timeout, stop and cancellation *contracts* need no modification — the Step 7 hold is evaluated inside them, never around them.
 
 ---
 
@@ -404,6 +412,7 @@ Accept `net` as an injected dependency so the harness can pass a stub; generate 
 | Both participants disconnect | NoContest (D-3). No eliminations. Fire `Ended` and return. If this drops the match to one or zero alive, Milestone 1's poll loop ends the match correctly. |
 | Both choose Steal | Both eliminated. At exactly two contestants remaining this legitimately ends the match with `NoWinner` (D-7). Intentional. |
 | Manager cancels mid-event (stop, timeout, alive ≤ 1) | `context.Wait` returns `false` → return immediately, apply nothing, `Cleanup` releases everything. No partial elimination. |
+| Match becomes decided mid-event (alive ≤ 1) | The manager grants the event its declared presentation hold before cancelling, so the reveal that decided the match is actually seen (build spec §3.9). The hold is an upper bound: a normal `Run` returns first. `Stop`, an event error and the timeout all still pre-empt it. |
 | Event exceeds `TimeoutSeconds` | Milestone 1 aborts the match. This must never happen in normal play, which is why `TimeoutSeconds` is a config sum with a five-second buffer and a harness scenario asserts the sum exceeds the worst-case lifecycle. |
 | Server shutdown | `BindToClose` → `Stop` → the cancellation path above. |
 | Input handler errors | Caught by `immediate()`. The submission is dropped and the event continues. A malformed client cannot abort a match. |
@@ -444,6 +453,16 @@ New scenarios:
 - `SplitOrStealStartedAudience` — the real Studio player receives exactly one `Started`, with `Role == "Participant"` when selected and `Role == "Observer"` when not, and still receives it while `Spectating` — proving the audience comes from `GetInMatchIds`, not `GetAliveIds`.
 - `HarnessSyntheticIdentity` — the five simulated contestants hold five distinct negative `UserId`s, none equal to the real player's; the real player keeps its actual `Player.UserId`; a removed and re-added `test:01` keeps the same synthetic id; `GetCard` returns a well-formed card for a real and a simulated participant and `nil` for an unknown id.
 - `SplitOrStealSimulatedPairIdentity` — with the real player eliminated so that two simulated contestants must be selected, `Choices` carries two distinct negative keys with each contestant's own choice, a mutual steal yields two distinct `EliminatedUserIds`, and a double disconnect yields two distinct `AbsentUserIds` — the last of which also proves the cards were cached at selection.
+
+Added at Step 7 for the presentation hold and production registration (build spec §5.3 is authoritative for the exact assertions):
+
+- `EventHoldNotRequested` — an event that declares no hold still exits immediately at `alive ≤ 1`. Pins the behaviour `ActiveDepartures` depends on.
+- `SplitOrStealFinalRevealHold` — final two, Split+Steal: `Revealed` is broadcast and `Ended` follows no earlier than `RevealSeconds` later; result `Winner`.
+- `SplitOrStealFinalForfeitReveal` — final two, one contestant removed mid-decision: a `Forfeit` `Revealed` is broadcast **before** `Ended`; result `Winner` = survivor.
+- `SplitOrStealFinalNoWinnerHold` — final two mutual steal: `Revealed` precedes `Ended` by the hold; result `NoWinner` with a nil `WinnerId`.
+- `EventHoldRespectsTimeout` — a hold longer than the event timeout neither defers the deadline nor converts a decided match into `Aborted`.
+- `EventHoldRespectsStop` — `Stop` during a hold cancels immediately, `Cleanup` runs once, `Ended` is still broadcast.
+- `ProductionRegistrationContract` — a registry built without the harness flag accepts `SplitOrSteal` and rejects `DebugEvent`.
 
 All 26 existing Milestone 1 scenarios must continue to pass unchanged. Build spec §5 is authoritative for the exact assertions; this list is the summary.
 
@@ -507,12 +526,13 @@ Each step is independently reviewable and ends with the three static checks.
    5. `init.client.luau` bootstrap. *Checkpoint: full group B, clean Output.*
 
    *Checkpoint: static checks pass; build spec §5.2 group B passes via the harness path.* **Not** a production Play session: `SplitOrSteal` is unregistered until step 7 and `MinimumPlayers` is 6, so a lone Studio player cannot start a match. Group C multi-client items are unreachable until step 7.
-7. **Register in `init.server.luau`.** First real end-to-end path.
-   *Checkpoint: multi-client matrix items 1, 3, 4, 10.*
-8. **Hardening pass.** Multi-client items 2, 5, 6, 7, 8, 9, 11 — privacy, disconnects, mobile, exploit smoke test, mutual-greed finale.
-9. **`PROJECT_STATUS.md`** record: append the measured harness suite runtime and session changelog per AGENTS rule 9.
+7. **Production integration.** The lifecycle correction, registration, and the end-to-end validation that only registration makes reachable. Build spec §8 is the normative Step 7 contract and §8.9 is the ordered sequence with its STOP gates; do not improvise an order from this summary.
+   *Checkpoint: build spec §8.9 gates 1–9 all green, including the full harness suite and all eleven §9 multi-client items across groups C and D.*
+8. **`PROJECT_STATUS.md`** record: the measured harness suite runtime, the group A–D results with VERIFIED and DEFERRED separated, and the session changelog per AGENTS rule 9. Milestone 2 may be called complete only when build spec §8.8's gate is satisfied.
 
-Steps 1–5 are server-only and fully harness-verifiable. If Milestone 2 has to stop early, stopping after step 5 leaves a coherent, tested, unregistered module rather than a half-wired feature.
+Steps 1–5 are server-only and fully harness-verifiable. If Milestone 2 has to stop early, stopping after step 5 leaves a coherent, tested, unregistered module rather than a half-wired feature. Within step 7 the equivalent safe stopping point is build spec §8.9 gate 4: the lifecycle correction is complete and proven, with the event still unregistered.
+
+**Renumbering note.** Step 7 previously read "Register in `init.server.luau`" and step 8 was a separate hardening pass. The Step 7 reconciliation merged them, because the hardening items and the lifecycle correction are prerequisites for calling the integration done rather than a later polish pass. The old step 9 is now step 8.
 
 ---
 

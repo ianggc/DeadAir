@@ -1,6 +1,6 @@
 # Dead Air — Project Status
 
-Last updated: 2026-09-21
+Last updated: 2026-09-23
 
 This file is the fast session-context document.
 
@@ -12,9 +12,13 @@ This file is the fast session-context document.
 
 ## Current phase
 
-**Milestone 1 committed (`34c661f`). Lore bible and Milestone 2 plan committed (`61b429b`). Pre-Milestone-2 documentation reconciliation done; implementation not started.**
+**Milestone 2 Steps 1–6 implemented and committed (`73a805d`, `origin/master`). Step 7 specified and not started. Milestone 2 is NOT complete.**
 
-The server match foundation and internal Studio harness are implemented and committed. Milestone 2 is the Split or Steal vertical slice: a validated client/server event transport, the minimum `EventContext` extension, the `SplitOrSteal` server module, a centralized copy module, and a minimal client event view. The approved architecture is `docs/MILESTONE_2_PLAN.md`. No Milestone 2 code has been written. The other five launch events and all later systems remain unimplemented.
+Milestone 1's server match foundation and Studio harness remain committed (`34c661f`); the lore bible and Milestone 2 plan at `61b429b`.
+
+Milestone 2 is the Split or Steal vertical slice. Implemented and committed so far: `GameConfig` `Net`/`Events`/`Debug.SplitOrSteal` blocks, `EventProtocol`, the `DeadAirRemotes` declaration, the `PlayerStateService` identity mapping, `EventNetService`, the `EventContext` extension and `RoundManager` wiring, `EventCopy`, the `SplitOrSteal` server module, and the Step 6 client slice (`EventClientRouter`, `SplitOrStealClient`, `EventUi`, the `init.client.luau` bootstrap). The harness carries 61 scenarios and last ran 61 passed / 0 failed.
+
+**`SplitOrSteal` is deliberately not registered in `init.server.luau` yet.** Step 7 is the production integration: the match-ending presentation-hold correction, registration, and the end-to-end plus multi-client validation that registration makes reachable. Its normative contract is `docs/MILESTONE_2_BUILD_SPEC.md` §8, and §8.8 is the gate that must be satisfied before any document calls Milestone 2 complete. The other five launch events and all later systems remain unimplemented.
 
 `docs/LORE_BIBLE.md` is authoritative for narrative canon and now governs where it conflicts with other documents.
 
@@ -175,7 +179,7 @@ Also established by this pass:
 
 Still deliberately unresolved and not to be filled in: everything in the lore bible's §14 BLACK BOX register, plus its TBD items (original-era dates, location, show title, network, ownership, staff, original-contestant names and biographies, and memory persistence).
 
-## Second implementation milestone — approved, not implemented
+## Second implementation milestone — Steps 1–6 implemented, Step 7 not started
 
 **Split or Steal vertical slice only.** Full architecture, remote contract, lifecycle, test matrix, and implementation order: `docs/MILESTONE_2_PLAN.md`.
 
@@ -193,7 +197,9 @@ Approved Split or Steal decisions (Established 2026-09-21):
 - Non-selected in-match contestants get the live simplified observer view.
 - Text-only Marty subtitle during Announce; no voice/audio system yet.
 
-Planned files: `src/shared/Net/EventProtocol.luau`, `src/shared/Copy/EventCopy.luau`, `src/server/Services/EventNetService.luau`, `src/server/Events/SplitOrSteal.luau`, `src/client/Events/EventClientRouter.luau`, `src/client/Events/SplitOrStealClient.luau`, `src/client/Ui/EventUi.luau`; plus modifications to `default.project.json`, `GameConfig`, `EventTypes`, `PlayerStateService`, `RoundManager`, `init.server.luau`, `init.client.luau`, and the Studio harness.
+As-built files (Steps 1–6, committed): `src/shared/Net/EventProtocol.luau`, `src/shared/Copy/EventCopy.luau`, `src/server/Services/EventNetService.luau`, `src/server/Events/SplitOrSteal.luau`, `src/client/EventClientRouter.luau`, `src/client/SplitOrStealClient.luau`, `src/client/Ui/EventUi.luau`; plus modifications to `default.project.json`, `GameConfig`, `EventTypes`, `PlayerStateService`, `RoundManager`, `init.client.luau`, and the Studio harness. The client modules are siblings of `init.client.luau` per build spec §7, not under a `Events/` folder as the plan's §2 table first sketched.
+
+Still to change in Step 7: `EventTypes` and `RoundManager` for the presentation hold, `SplitOrSteal.Start` to declare it, `init.server.luau` for registration, and the Studio harness for scenarios 29–35.
 
 Architectural rules settled before implementation: `EventNetService` is a server-lifetime singleton performing transport validation only; `RoundManager` keeps sole ownership of the `immediate()` non-yield wrapper; `EventContext.TestProfile` selects an accelerated `Debug.SplitOrSteal` timing profile so the harness stays inside `ScenarioTimeoutSeconds` without changing the approved D-6 production timings.
 
@@ -211,10 +217,13 @@ Out of Milestone 2 scope: the other five events, Airtime, XP, levels, persistenc
 
 ## Next recommended action
 
-Milestone 1 is committed as `34c661f`; the lore bible and Milestone 2 plan as `61b429b`. The pre-Milestone-2 documentation reconciliation is complete and uncommitted.
+Milestone 1 is committed as `34c661f`; the lore bible and Milestone 2 plan as `61b429b`; Milestone 2 Steps 1–6 as `73a805d`, which matches `origin/master`.
 
-1. Commit the documentation batch in GitHub Desktop, for example `Reconcile narrative canon and finalize Milestone 2 plan`.
-2. Hand Codex step 1 of the implementation order in `docs/MILESTONE_2_PLAN.md` section 11. Work one step at a time; each step ends with `stylua --check src`, `selene src`, and the pinned Luau analysis before the next begins.
-3. Section 5.1 of the plan lists behaviours derived from the approved decisions rather than stated verbatim. Skim it once before implementation starts — any of them can still be vetoed.
-4. `docs/MILESTONE_2_BUILD_SPEC.md` now fixes every value Codex would otherwise have to invent — config numbers including the accelerated harness timings, the wire protocol, all changed type signatures, the approved copy, and 28 test specifications. Hand it to Codex together with the plan.
-5. Build spec §6 lists four corrections it makes to the plan, found by tracing it against the Milestone 1 source. §6.3 is a behaviour note that needs your eye: with only one event registered, a lobby that splits every round never reaches a winner. It resolves itself once more events exist; anything else would be new gameplay and needs approval.
+Step 7 is the final Milestone 2 production integration. Its contract was reconciled against the committed source on 2026-09-23 and is normative in `docs/MILESTONE_2_BUILD_SPEC.md` §8.
+
+1. Review the Step 7 amendments: build spec §3.9 (presentation hold), §5.3 (new scenarios 29–35), §6.8 (why the truncation happened), §8 (the whole Step 7 contract), and plan §5.1 item 6, §7 and §11.
+2. Hand Codex build spec §8.9 and have it execute the gates in order. It stops at any STOP condition rather than improvising. Gate 4 is the safe stopping point: the lifecycle correction proven, the event still unregistered.
+3. Two decisions are yours, not Codex's. **Multi-client procedure:** six real Studio clients for at least one full match, plus an optional temporary `Config.Match.MinimumPlayers` reduction — restored before committing — for final-two work (build spec §8.8). **Pacing:** with one registered event, two contestants who both keep splitting produce a match that cannot end (§6.3, §8.3). Step 7 documents it and changes no gameplay; a round cap would be new gameplay and needs your approval.
+4. Plan §5.1 item 6 is a newly derived behaviour and remains open to veto. If the presentation hold is vetoed, Step 7 is blocked until an alternative is approved — the rejected alternatives and why they fail are in build spec §3.9.
+5. Step 6 follow-ups L-2, L-3 and L-4 are all deferred (build spec §8.10). Do not let them creep into Step 7.
+6. Milestone 2 may not be called complete until every condition in build spec §8.8 is satisfied, each with named evidence.
