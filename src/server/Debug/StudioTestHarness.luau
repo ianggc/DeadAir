@@ -236,10 +236,12 @@ type SentState = { Player: Player, Payload: any }
 local function withCapturedState(callback: ({ SentState }) -> ())
 	local sent: { SentState } = {}
 	local remote = net._eventState
-	-- Replace only the final engine send; all scope/audience/stamping guards still run.
+	-- Capture the final engine send; all scope/audience/stamping guards still run.
 	rawset(net :: any, "_eventState", {
 		FireClient = function(_, player: Player, payload: any)
 			table.insert(sent, { Player = player, Payload = payload })
+			-- Keep assertions on captured payloads while exercising the real Studio client.
+			remote:FireClient(player, payload)
 		end,
 	})
 	local ok, err = xpcall(function()
