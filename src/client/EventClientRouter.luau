@@ -7,6 +7,7 @@ export type ClientModule = {
 	Start: (self: any, payload: any) -> (),
 	Update: (self: any, payload: any) -> (),
 	EnterNeutral: (self: any) -> (),
+	NextDeadline: (self: any) -> number?,
 	Teardown: (self: any) -> (),
 }
 
@@ -18,7 +19,6 @@ export type Instance = typeof(setmetatable(
 		_registry: { [string]: ClientModule },
 		_activeInstanceId: string?,
 		_activeModule: ClientModule?,
-		_watchdogDeadline: number?,
 		_watchdogTask: thread?,
 		_connection: RBXScriptConnection?,
 	},
@@ -36,7 +36,6 @@ function EventClientRouter.new(registry: { [string]: ClientModule }): Instance
 		_registry = registry,
 		_activeInstanceId = nil :: string?,
 		_activeModule = nil :: ClientModule?,
-		_watchdogDeadline = nil :: number?,
 		_watchdogTask = nil :: thread?,
 		_connection = nil :: RBXScriptConnection?,
 	}, EventClientRouter)
@@ -55,7 +54,6 @@ end
 
 function EventClientRouter._armWatchdog(self: Instance, deadline: number?)
 	self:_cancelWatchdog()
-	self._watchdogDeadline = deadline
 	if deadline == nil then
 		return
 	end
@@ -73,7 +71,6 @@ end
 
 function EventClientRouter._clear(self: Instance)
 	self:_cancelWatchdog()
-	self._watchdogDeadline = nil
 	if self._activeModule then
 		self._activeModule:Teardown()
 	end
@@ -98,33 +95,19 @@ function EventClientRouter._receive(self: Instance, rawPayload: unknown)
 		self._activeInstanceId = payload.InstanceId
 		self._activeModule = module
 		module:Start(payload)
-		self:_armWatchdog(if type(payload.DecisionDeadline) == "number" then payload.DecisionDeadline else nil)
+		self:_armWatchdog(module:NextDeadline())
 		return
 	end
 	if payload.InstanceId ~= self._activeInstanceId or not self._activeModule then
-		return
-	end
-	if
-		payload.Kind ~= "Locked"
-		and payload.Kind ~= "Suspense"
-		and payload.Kind ~= "Revealed"
-		and payload.Kind ~= "Ended"
-	then
 		return
 	end
 	if payload.Kind == "Ended" then
 		self:_clear()
 		return
 	end
-	local deadline = self._watchdogDeadline
-	if payload.Kind == "Suspense" and type(payload.SuspenseUntil) == "number" then
-		deadline = payload.SuspenseUntil
-	elseif payload.Kind == "Revealed" and type(payload.DisplayUntil) == "number" then
-		deadline = payload.DisplayUntil
-	end
 	self:_cancelWatchdog()
 	self._activeModule:Update(payload)
-	self:_armWatchdog(deadline)
+	self:_armWatchdog(self._activeModule:NextDeadline())
 end
 
 function EventClientRouter.Teardown(self: Instance)

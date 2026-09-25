@@ -1,15 +1,13 @@
 --!strict
 
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
-local Copy = require(ReplicatedStorage.Shared.Copy.EventCopy).SplitOrSteal
-local Protocol = require(ReplicatedStorage.Shared.Net.EventProtocol)
+export type Option = { Id: string, Label: string }
 
-type Choice = Protocol.Choice
-type Card = Protocol.ParticipantCard
-export type RevealChoice = { DisplayName: string, Choice: string }
+local ROW_HEIGHT = 52
+local ROW_GAP = 4
+local MAX_OPTIONS_HEIGHT = 220
 
 local EventUi = {}
 EventUi.__index = EventUi
@@ -17,17 +15,16 @@ EventUi.__index = EventUi
 export type Instance = typeof(setmetatable(
 	{} :: {
 		_gui: ScreenGui,
+		_panel: Frame,
 		_header: TextLabel,
-		_cards: TextLabel,
+		_headline: TextLabel,
 		_subtitle: TextLabel,
 		_status: TextLabel,
 		_countdown: TextLabel,
 		_reveal: TextLabel,
-		_choices: Frame,
-		_split: TextButton,
-		_steal: TextButton,
-		_splitConnection: RBXScriptConnection?,
-		_stealConnection: RBXScriptConnection?,
+		_options: ScrollingFrame,
+		_optionButtons: { TextButton },
+		_optionConnections: { RBXScriptConnection },
 		_countdownConnection: RBXScriptConnection?,
 		_deadline: number?,
 	},
@@ -65,43 +62,33 @@ function EventUi.new(): Instance
 	panel.BackgroundTransparency = 0.15
 	panel.Parent = gui
 
-	local choices = Instance.new("Frame")
-	choices.Name = "Choices"
-	choices.AnchorPoint = Vector2.new(0.5, 0)
-	choices.Position = UDim2.new(0.5, 0, 0, 126)
-	choices.Size = UDim2.new(1, -16, 0, 52)
-	choices.BackgroundTransparency = 1
-	choices.Visible = false
-	choices.Parent = panel
-	local choiceLimit = Instance.new("UISizeConstraint")
-	choiceLimit.MaxSize = Vector2.new(288, 52)
-	choiceLimit.Parent = choices
-	local function button(name: string, textValue: string, right: boolean): TextButton
-		local item = Instance.new("TextButton")
-		item.Name = name
-		item.Text = textValue
-		item.Font = Enum.Font.GothamBold
-		item.TextScaled = true
-		item.TextColor3 = Color3.new(1, 1, 1)
-		item.BackgroundColor3 = Color3.fromRGB(51, 69, 91)
-		item.Size = UDim2.new(0.5, -4, 1, 0)
-		item.Position = if right then UDim2.new(0.5, 4, 0, 0) else UDim2.fromOffset(0, 0)
-		item.Parent = choices
-		return item
-	end
+	local options = Instance.new("ScrollingFrame")
+	options.Name = "Options"
+	options.AnchorPoint = Vector2.new(0.5, 0)
+	options.Position = UDim2.new(0.5, 0, 0, 126)
+	options.Size = UDim2.new(1, -16, 0, 0)
+	options.CanvasSize = UDim2.fromOffset(0, 0)
+	options.ScrollBarThickness = 6
+	options.BackgroundTransparency = 1
+	options.BorderSizePixel = 0
+	options.Visible = false
+	options.Parent = panel
+	local optionLimit = Instance.new("UISizeConstraint")
+	optionLimit.MaxSize = Vector2.new(288, MAX_OPTIONS_HEIGHT)
+	optionLimit.Parent = options
+
 	local self = setmetatable({
 		_gui = gui,
+		_panel = panel,
 		_header = label("Header", panel, 4, 30),
-		_cards = label("Participants", panel, 36, 28),
+		_headline = label("Headline", panel, 36, 28),
 		_subtitle = label("MartySubtitle", gui, 0, 54),
 		_status = label("Status", panel, 66, 28),
 		_countdown = label("Countdown", panel, 96, 28),
 		_reveal = label("Reveal", panel, 125, 55),
-		_choices = choices,
-		_split = button("Split", Copy.ChoiceSplit, false),
-		_steal = button("Steal", Copy.ChoiceSteal, true),
-		_splitConnection = nil :: RBXScriptConnection?,
-		_stealConnection = nil :: RBXScriptConnection?,
+		_options = options,
+		_optionButtons = {} :: { TextButton },
+		_optionConnections = {} :: { RBXScriptConnection },
 		_countdownConnection = nil :: RBXScriptConnection?,
 		_deadline = nil :: number?,
 	}, EventUi)
@@ -111,13 +98,12 @@ function EventUi.new(): Instance
 	return self
 end
 
-function EventUi.SetParticipants(self: Instance, cards: { Card })
-	local a, b = cards[1], cards[2]
-	self._cards.Text = if a and b then self:Format(Copy.ObserverTitle, { a = a.DisplayName, b = b.DisplayName }) else ""
-end
-
 function EventUi.SetHeader(self: Instance, eventName: string)
 	self._header.Text = eventName
+end
+
+function EventUi.SetHeadline(self: Instance, value: string)
+	self._headline.Text = value
 end
 
 function EventUi.SetSubtitle(self: Instance, value: string)
@@ -145,28 +131,55 @@ function EventUi.SetCountdown(self: Instance, deadline: number?)
 	self._countdownConnection = RunService.RenderStepped:Connect(render)
 end
 
-function EventUi.SetChoices(self: Instance, handler: ((Choice) -> ())?)
-	if self._splitConnection then
-		self._splitConnection:Disconnect()
-		self._splitConnection = nil
+function EventUi.SetOptions(self: Instance, optionList: { Option }?, handler: ((id: string) -> ())?)
+	for _, connection in self._optionConnections do
+		connection:Disconnect()
 	end
-	if self._stealConnection then
-		self._stealConnection:Disconnect()
-		self._stealConnection = nil
+	for _, button in self._optionButtons do
+		button:Destroy()
 	end
-	self._choices.Visible = handler ~= nil
-	if handler then
-		self._splitConnection = self._split.MouseButton1Click:Connect(function()
-			handler("Split")
-		end)
-		self._stealConnection = self._steal.MouseButton1Click:Connect(function()
-			handler("Steal")
-		end)
+	table.clear(self._optionConnections)
+	table.clear(self._optionButtons)
+
+	local count = if optionList then #optionList else 0
+	local contentHeight = if count > 0 then count * ROW_HEIGHT + (count - 1) * ROW_GAP else 0
+	local visibleHeight = math.min(contentHeight, MAX_OPTIONS_HEIGHT)
+	self._options.Visible = count > 0
+	self._options.Size = UDim2.new(1, -16, 0, visibleHeight)
+	self._options.CanvasSize = UDim2.fromOffset(0, contentHeight)
+	self._options.CanvasPosition = Vector2.zero
+	self._panel.Size = UDim2.new(0.8, 0, 0, if count > 0 then 134 + visibleHeight else 186)
+	if not optionList then
+		return
 	end
+
+	for index, option in optionList do
+		local button = Instance.new("TextButton")
+		button.Name = "Option" .. tostring(index)
+		button.Text = option.Label
+		button.Font = Enum.Font.GothamBold
+		button.TextScaled = true
+		button.TextColor3 = Color3.new(1, 1, 1)
+		button.BackgroundColor3 = Color3.fromRGB(51, 69, 91)
+		button.Size = UDim2.new(1, -8, 0, ROW_HEIGHT)
+		button.Position = UDim2.fromOffset(0, (index - 1) * (ROW_HEIGHT + ROW_GAP))
+		button.Parent = self._options
+		table.insert(self._optionButtons, button)
+		if handler then
+			local id = option.Id
+			table.insert(
+				self._optionConnections,
+				button.MouseButton1Click:Connect(function()
+					handler(id)
+				end)
+			)
+		end
+	end
+	self:SetOptionsEnabled(handler ~= nil)
 end
 
-function EventUi.SetChoicesEnabled(self: Instance, enabled: boolean)
-	for _, button in { self._split, self._steal } do
+function EventUi.SetOptionsEnabled(self: Instance, enabled: boolean)
+	for _, button in self._optionButtons do
 		button.Active = enabled
 		button.Interactable = enabled
 		button.AutoButtonColor = enabled
@@ -174,16 +187,16 @@ function EventUi.SetChoicesEnabled(self: Instance, enabled: boolean)
 	end
 end
 
-function EventUi.SetReveal(self: Instance, value: string?, choices: { RevealChoice }?)
+function EventUi.SetReveal(self: Instance, value: string?, rows: { string }?)
 	self._reveal.Visible = value ~= nil
 	if value == nil then
 		self._reveal.Text = ""
 		return
 	end
 	local lines = { value }
-	if choices then
-		for _, item in choices do
-			table.insert(lines, item.DisplayName .. ": " .. item.Choice)
+	if rows then
+		for _, row in rows do
+			table.insert(lines, row)
 		end
 	end
 	self._reveal.Text = table.concat(lines, "\n")
@@ -197,7 +210,7 @@ end
 
 function EventUi.Destroy(self: Instance)
 	self:SetCountdown(nil)
-	self:SetChoices(nil)
+	self:SetOptions(nil, nil)
 	self._gui:Destroy()
 end
 

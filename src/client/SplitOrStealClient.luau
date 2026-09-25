@@ -23,6 +23,7 @@ export type Instance = typeof(setmetatable(
 		_submitted: boolean,
 		_revealed: boolean,
 		_lockedCount: number,
+		_nextDeadline: number?,
 		_announceTask: thread?,
 	},
 	SplitOrStealClient
@@ -55,6 +56,7 @@ function SplitOrStealClient.new(): Instance
 		_submitted = false,
 		_revealed = false,
 		_lockedCount = 0,
+		_nextDeadline = nil :: number?,
 		_announceTask = nil :: thread?,
 	}, SplitOrStealClient)
 end
@@ -75,21 +77,27 @@ function SplitOrStealClient._showDecision(self: Instance)
 			end
 		end
 		ui:SetStatus(if self._lockedCount == 2 then Copy.Locked else Copy.Prompt)
-		ui:SetChoices(function(choice: Choice)
+		ui:SetOptions({
+			{ Id = "Split", Label = Copy.ChoiceSplit },
+			{ Id = "Steal", Label = Copy.ChoiceSteal },
+		}, function(id: string)
+			if id ~= "Split" and id ~= "Steal" then
+				return
+			end
 			local expired = workspace:GetServerTimeNow() >= started.DecisionDeadline
 			if not isDeciding(self) or self._submitted or expired then
 				return
 			end
 			self._submitted = true
-			ui:SetChoicesEnabled(false)
+			ui:SetOptionsEnabled(false)
 			if opponent then
 				ui:SetStatus(ui:Format(Copy.WaitingOnOpponent, { opponent = opponent.DisplayName }))
 			end
-			input:FireServer({ InstanceId = started.InstanceId, Action = "Choose", Choice = choice })
+			input:FireServer({ InstanceId = started.InstanceId, Action = "Choose", Choice = id })
 		end)
-		ui:SetChoicesEnabled(not self._submitted and workspace:GetServerTimeNow() < started.DecisionDeadline)
+		ui:SetOptionsEnabled(not self._submitted and workspace:GetServerTimeNow() < started.DecisionDeadline)
 	else
-		ui:SetChoices(nil)
+		ui:SetOptions(nil, nil)
 		ui:SetStatus(observerLockText(self._lockedCount))
 	end
 end
@@ -98,10 +106,13 @@ function SplitOrStealClient.Start(self: Instance, payload: Started)
 	self:Teardown()
 	self._started = payload
 	self._phase = "Announce"
+	-- Announce advances locally; the server decision deadline is the next watchdog boundary.
+	self._nextDeadline = payload.DecisionDeadline
 	local ui = EventUi.new()
 	self._ui = ui
 	ui:SetHeader(Copy.Name)
-	ui:SetParticipants(payload.Participants)
+	local a, b = payload.Participants[1], payload.Participants[2]
+	ui:SetHeadline(if a and b then ui:Format(Copy.ObserverTitle, { a = a.DisplayName, b = b.DisplayName }) else "")
 	ui:SetSubtitle(payload.MartyLine)
 	ui:SetStatus("")
 	ui:SetReveal(nil, nil)
@@ -137,7 +148,7 @@ function SplitOrStealClient._showReveal(self: Instance, payload: Protocol.Reveal
 		return
 	end
 	local textValue: string
-	local choices: { EventUi.RevealChoice }? = nil
+	local rows: { string }? = nil
 	if payload.Outcome == "NoContest" then
 		textValue = Copy.Reveal.NoContest
 	elseif payload.Outcome == "Forfeit" then
@@ -154,9 +165,9 @@ function SplitOrStealClient._showReveal(self: Instance, payload: Protocol.Reveal
 		if not choiceA or not choiceB then
 			return
 		end
-		choices = {
-			{ DisplayName = a.DisplayName, Choice = if choiceA == "Split" then Copy.ChoiceSplit else Copy.ChoiceSteal },
-			{ DisplayName = b.DisplayName, Choice = if choiceB == "Split" then Copy.ChoiceSplit else Copy.ChoiceSteal },
+		rows = {
+			a.DisplayName .. ": " .. (if choiceA == "Split" then Copy.ChoiceSplit else Copy.ChoiceSteal),
+			b.DisplayName .. ": " .. (if choiceB == "Split" then Copy.ChoiceSplit else Copy.ChoiceSteal),
 		}
 		if choiceA == "Split" and choiceB == "Split" then
 			textValue = Copy.Reveal.SplitSplit
@@ -173,9 +184,10 @@ function SplitOrStealClient._showReveal(self: Instance, payload: Protocol.Reveal
 	end
 	self._phase = "Reveal"
 	self._revealed = true
-	ui:SetChoices(nil)
+	self._nextDeadline = payload.DisplayUntil
+	ui:SetOptions(nil, nil)
 	ui:SetStatus("")
-	ui:SetReveal(textValue, choices)
+	ui:SetReveal(textValue, rows)
 	ui:SetCountdown(payload.DisplayUntil)
 end
 
@@ -197,7 +209,8 @@ function SplitOrStealClient.Update(self: Instance, payload: State)
 		cancelTask(self._announceTask)
 		self._announceTask = nil
 		self._phase = "Suspense"
-		ui:SetChoices(nil)
+		self._nextDeadline = payload.SuspenseUntil
+		ui:SetOptions(nil, nil)
 		ui:SetStatus(Copy.Suspense)
 		ui:SetCountdown(payload.SuspenseUntil)
 	elseif payload.Kind == "Revealed" then
@@ -215,11 +228,16 @@ function SplitOrStealClient.EnterNeutral(self: Instance)
 	cancelTask(self._announceTask)
 	self._announceTask = nil
 	self._phase = "Waiting"
-	ui:SetChoices(nil)
+	self._nextDeadline = nil
+	ui:SetOptions(nil, nil)
 	if not self._revealed then
 		ui:SetStatus("")
 	end
 	ui:SetCountdown(workspace:GetServerTimeNow())
+end
+
+function SplitOrStealClient.NextDeadline(self: Instance): number?
+	return self._nextDeadline
 end
 
 function SplitOrStealClient.Teardown(self: Instance)
@@ -234,6 +252,7 @@ function SplitOrStealClient.Teardown(self: Instance)
 	self._submitted = false
 	self._revealed = false
 	self._lockedCount = 0
+	self._nextDeadline = nil
 end
 
 return SplitOrStealClient
