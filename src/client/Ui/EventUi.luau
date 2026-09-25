@@ -8,6 +8,17 @@ export type Option = { Id: string, Label: string }
 local ROW_HEIGHT = 52
 local ROW_GAP = 4
 local MAX_OPTIONS_HEIGHT = 220
+local MIN_OPTIONS_HEIGHT = 24
+local PANEL_CHROME_HEIGHT = 134
+local PANEL_BASE_HEIGHT = 186
+local PANEL_TOP_SCALE = 0.09
+local SUBTITLE_RESERVE = 72
+local PANEL_BOTTOM_MARGIN = 12
+local REVEAL_TOP = 125
+local REVEAL_BOTTOM_PADDING = 6
+local REVEAL_LINE_HEIGHT = 20
+local REVEAL_PADDING = 8
+local MIN_REVEAL_HEIGHT = 55
 
 local EventUi = {}
 EventUi.__index = EventUi
@@ -21,11 +32,14 @@ export type Instance = typeof(setmetatable(
 		_subtitle: TextLabel,
 		_status: TextLabel,
 		_countdown: TextLabel,
+		_revealFrame: ScrollingFrame,
 		_reveal: TextLabel,
+		_revealLineCount: number,
 		_options: ScrollingFrame,
 		_optionButtons: { TextButton },
 		_optionConnections: { RBXScriptConnection },
 		_countdownConnection: RBXScriptConnection?,
+		_viewportConnection: RBXScriptConnection?,
 		_deadline: number?,
 	},
 	EventUi
@@ -56,8 +70,8 @@ function EventUi.new(): Instance
 	local panel = Instance.new("Frame")
 	panel.Name = "EventPanel"
 	panel.AnchorPoint = Vector2.new(0.5, 0)
-	panel.Position = UDim2.fromScale(0.5, 0.09)
-	panel.Size = UDim2.new(0.8, 0, 0, 186)
+	panel.Position = UDim2.fromScale(0.5, PANEL_TOP_SCALE)
+	panel.Size = UDim2.new(0.8, 0, 0, PANEL_BASE_HEIGHT)
 	panel.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
 	panel.BackgroundTransparency = 0.15
 	panel.Parent = gui
@@ -77,6 +91,24 @@ function EventUi.new(): Instance
 	optionLimit.MaxSize = Vector2.new(288, MAX_OPTIONS_HEIGHT)
 	optionLimit.Parent = options
 
+	local revealFrame = Instance.new("ScrollingFrame")
+	revealFrame.Name = "RevealFrame"
+	revealFrame.Position = UDim2.fromOffset(12, REVEAL_TOP)
+	revealFrame.Size = UDim2.new(1, -24, 0, MIN_REVEAL_HEIGHT)
+	revealFrame.CanvasSize = UDim2.fromOffset(0, 0)
+	revealFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	revealFrame.ScrollBarThickness = 6
+	revealFrame.BackgroundTransparency = 1
+	revealFrame.BorderSizePixel = 0
+	revealFrame.Visible = false
+	revealFrame.Parent = panel
+
+	local reveal = label("Reveal", revealFrame, 0, 0)
+	reveal.TextScaled = false
+	reveal.TextSize = 16
+	reveal.AutomaticSize = Enum.AutomaticSize.Y
+	reveal.Size = UDim2.new(1, -12, 0, 0)
+
 	local self = setmetatable({
 		_gui = gui,
 		_panel = panel,
@@ -85,16 +117,21 @@ function EventUi.new(): Instance
 		_subtitle = label("MartySubtitle", gui, 0, 54),
 		_status = label("Status", panel, 66, 28),
 		_countdown = label("Countdown", panel, 96, 28),
-		_reveal = label("Reveal", panel, 125, 55),
+		_revealFrame = revealFrame,
+		_reveal = reveal,
+		_revealLineCount = 0,
 		_options = options,
 		_optionButtons = {} :: { TextButton },
 		_optionConnections = {} :: { RBXScriptConnection },
 		_countdownConnection = nil :: RBXScriptConnection?,
+		_viewportConnection = nil :: RBXScriptConnection?,
 		_deadline = nil :: number?,
 	}, EventUi)
 	self._subtitle.AnchorPoint = Vector2.new(0, 1)
 	self._subtitle.Position = UDim2.new(0, 12, 1, -18)
-	self._reveal.Visible = false
+	self._viewportConnection = gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		self:_applyOptionLayout()
+	end)
 	return self
 end
 
@@ -131,6 +168,41 @@ function EventUi.SetCountdown(self: Instance, deadline: number?)
 	self._countdownConnection = RunService.RenderStepped:Connect(render)
 end
 
+function EventUi._maxPanelHeight(self: Instance): number
+	local viewportHeight = self._gui.AbsoluteSize.Y
+	if viewportHeight <= 0 then
+		return math.huge
+	end
+	return viewportHeight - (viewportHeight * PANEL_TOP_SCALE) - SUBTITLE_RESERVE - PANEL_BOTTOM_MARGIN
+end
+
+function EventUi._maxOptionsHeight(self: Instance): number
+	return math.clamp(self:_maxPanelHeight() - PANEL_CHROME_HEIGHT, MIN_OPTIONS_HEIGHT, MAX_OPTIONS_HEIGHT)
+end
+
+function EventUi._applyOptionLayout(self: Instance)
+	local count = #self._optionButtons
+	local contentHeight = if count > 0 then count * ROW_HEIGHT + (count - 1) * ROW_GAP else 0
+	local visibleHeight = math.min(contentHeight, self:_maxOptionsHeight())
+	self._options.Visible = count > 0
+	self._options.Size = UDim2.new(1, -16, 0, visibleHeight)
+	self._options.CanvasSize = UDim2.fromOffset(0, contentHeight)
+	local maxPanelHeight = self:_maxPanelHeight()
+	local naturalPanel = PANEL_BASE_HEIGHT
+	if count > 0 then
+		naturalPanel = PANEL_CHROME_HEIGHT + visibleHeight
+	elseif self._revealFrame.Visible then
+		local naturalReveal = self._revealLineCount * REVEAL_LINE_HEIGHT + REVEAL_PADDING
+		local maxRevealAvailable = maxPanelHeight - REVEAL_TOP - REVEAL_BOTTOM_PADDING
+		local revealHeight =
+			math.clamp(naturalReveal, math.min(MIN_REVEAL_HEIGHT, maxRevealAvailable), maxRevealAvailable)
+		self._revealFrame.Size = UDim2.new(1, -24, 0, revealHeight)
+		naturalPanel = REVEAL_TOP + revealHeight + REVEAL_BOTTOM_PADDING
+	end
+	local panelHeight = math.max(PANEL_CHROME_HEIGHT, math.min(naturalPanel, maxPanelHeight))
+	self._panel.Size = UDim2.new(0.8, 0, 0, panelHeight)
+end
+
 function EventUi.SetOptions(self: Instance, optionList: { Option }?, handler: ((id: string) -> ())?)
 	for _, connection in self._optionConnections do
 		connection:Disconnect()
@@ -141,41 +213,33 @@ function EventUi.SetOptions(self: Instance, optionList: { Option }?, handler: ((
 	table.clear(self._optionConnections)
 	table.clear(self._optionButtons)
 
-	local count = if optionList then #optionList else 0
-	local contentHeight = if count > 0 then count * ROW_HEIGHT + (count - 1) * ROW_GAP else 0
-	local visibleHeight = math.min(contentHeight, MAX_OPTIONS_HEIGHT)
-	self._options.Visible = count > 0
-	self._options.Size = UDim2.new(1, -16, 0, visibleHeight)
-	self._options.CanvasSize = UDim2.fromOffset(0, contentHeight)
 	self._options.CanvasPosition = Vector2.zero
-	self._panel.Size = UDim2.new(0.8, 0, 0, if count > 0 then 134 + visibleHeight else 186)
-	if not optionList then
-		return
-	end
-
-	for index, option in optionList do
-		local button = Instance.new("TextButton")
-		button.Name = "Option" .. tostring(index)
-		button.Text = option.Label
-		button.Font = Enum.Font.GothamBold
-		button.TextScaled = true
-		button.TextColor3 = Color3.new(1, 1, 1)
-		button.BackgroundColor3 = Color3.fromRGB(51, 69, 91)
-		button.Size = UDim2.new(1, -8, 0, ROW_HEIGHT)
-		button.Position = UDim2.fromOffset(0, (index - 1) * (ROW_HEIGHT + ROW_GAP))
-		button.Parent = self._options
-		table.insert(self._optionButtons, button)
-		if handler then
-			local id = option.Id
-			table.insert(
-				self._optionConnections,
-				button.MouseButton1Click:Connect(function()
-					handler(id)
-				end)
-			)
+	if optionList then
+		for index, option in optionList do
+			local button = Instance.new("TextButton")
+			button.Name = "Option" .. tostring(index)
+			button.Text = option.Label
+			button.Font = Enum.Font.GothamBold
+			button.TextScaled = true
+			button.TextColor3 = Color3.new(1, 1, 1)
+			button.BackgroundColor3 = Color3.fromRGB(51, 69, 91)
+			button.Size = UDim2.new(1, -8, 0, ROW_HEIGHT)
+			button.Position = UDim2.fromOffset(0, (index - 1) * (ROW_HEIGHT + ROW_GAP))
+			button.Parent = self._options
+			table.insert(self._optionButtons, button)
+			if handler then
+				local id = option.Id
+				table.insert(
+					self._optionConnections,
+					button.MouseButton1Click:Connect(function()
+						handler(id)
+					end)
+				)
+			end
 		end
+		self:SetOptionsEnabled(handler ~= nil)
 	end
-	self:SetOptionsEnabled(handler ~= nil)
+	self:_applyOptionLayout()
 end
 
 function EventUi.SetOptionsEnabled(self: Instance, enabled: boolean)
@@ -188,11 +252,15 @@ function EventUi.SetOptionsEnabled(self: Instance, enabled: boolean)
 end
 
 function EventUi.SetReveal(self: Instance, value: string?, rows: { string }?)
-	self._reveal.Visible = value ~= nil
+	self._revealFrame.Visible = value ~= nil
+	self._revealFrame.CanvasPosition = Vector2.zero
 	if value == nil then
+		self._revealLineCount = 0
 		self._reveal.Text = ""
+		self:_applyOptionLayout()
 		return
 	end
+	self._revealLineCount = 1 + (if rows then #rows else 0)
 	local lines = { value }
 	if rows then
 		for _, row in rows do
@@ -200,6 +268,7 @@ function EventUi.SetReveal(self: Instance, value: string?, rows: { string }?)
 		end
 	end
 	self._reveal.Text = table.concat(lines, "\n")
+	self:_applyOptionLayout()
 end
 
 function EventUi.Format(_self: Instance, template: string, values: { [string]: string }): string
@@ -209,6 +278,10 @@ function EventUi.Format(_self: Instance, template: string, values: { [string]: s
 end
 
 function EventUi.Destroy(self: Instance)
+	if self._viewportConnection then
+		self._viewportConnection:Disconnect()
+		self._viewportConnection = nil
+	end
 	self:SetCountdown(nil)
 	self:SetOptions(nil, nil)
 	self._gui:Destroy()
