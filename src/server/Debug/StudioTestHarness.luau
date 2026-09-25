@@ -14,7 +14,9 @@ local EventTypes = require(Server.Events.EventTypes)
 local EventNetService = require(Server.Services.EventNetService)
 local EventProtocol = require(ReplicatedStorage.Shared.Net.EventProtocol)
 local EventCopy = require(ReplicatedStorage.Shared.Copy.EventCopy).SplitOrSteal
+local VoteCopy = require(ReplicatedStorage.Shared.Copy.EventCopy).VoteOff
 local SplitOrSteal = require(Server.Events.SplitOrSteal)
+local VoteOff = require(Server.Events.VoteOff)
 local Types = require(ReplicatedStorage.Shared.Types.GameTypes)
 local State = Config.MatchState
 
@@ -2098,6 +2100,897 @@ function scenarios.ProductionRegistrationContract()
 	assert(#production:GetEligible(nil, 1) == 0, "Event selected below minimum")
 	assert(#production:GetEligible(SplitOrSteal.Id, 2) == 1, "Sole eligible event could not repeat")
 	assert(SplitOrSteal.Create() ~= SplitOrSteal.Create(), "Factory reused an event instance")
+end
+
+type VoteResult = {
+	Value: Fixture,
+	Event: any,
+	Context: EventTypes.EventContext,
+	Sent: { SentState },
+	EndingPlayers: { [string]: Types.ParticipantSnapshot },
+}
+
+local function voteRound(
+	setup: ((Fixture) -> ())?,
+	act: ((Fixture, any, EventTypes.EventContext, { SentState }) -> ())?
+): VoteResult
+	local result: VoteResult? = nil
+	withCapturedState(function(sent)
+		local value = fixture()
+		local event: any = nil
+		local context: EventTypes.EventContext? = nil
+		local endingPlayers: { [string]: Types.ParticipantSnapshot }? = nil
+		local actionDone = false
+		local actionError: string? = nil
+		value.Registry:Register({
+			Id = VoteOff.Id,
+			MinParticipants = VoteOff.MinParticipants,
+			TimeoutSeconds = Config.Debug.VoteOff.TimeoutSeconds,
+			Create = function(): EventTypes.Event
+				event = VoteOff.Create()
+				local originalStart = event.Start
+				rawset(event, "Start", function(self: any, eventContext: EventTypes.EventContext)
+					if setup then
+						setup(value)
+					end
+					originalStart(self, eventContext)
+					context = eventContext
+					if act then
+						task.spawn(function()
+							local ok, err = xpcall(function()
+								act(value, self, eventContext, sent)
+							end, debug.traceback)
+							if not ok then
+								actionError = tostring(err)
+							end
+							actionDone = true
+						end)
+					else
+						actionDone = true
+					end
+				end)
+				return event
+			end,
+		})
+		start(value, function(snapshot)
+			if snapshot.State == State.EventEnding then
+				endingPlayers = value.Players:GetSnapshot()
+				manager(value):Stop("One Vote-Off round complete")
+			end
+		end)
+		finished(value, "Aborted")
+		awaitCondition(function()
+			return actionDone
+		end)
+		assert(actionError == nil, tostring(actionError))
+		assert(event and context and endingPlayers, "Vote-Off round was not observed")
+		result = {
+			Value = value,
+			Event = event,
+			Context = context,
+			Sent = sent,
+			EndingPlayers = endingPlayers,
+		}
+	end)
+	releaseFixture()
+	return result :: VoteResult
+end
+
+local function voteWindow(event: any)
+	awaitCondition(function()
+		return event._phase == "Vote"
+	end)
+end
+
+local function runoffWindow(event: any)
+	awaitCondition(function()
+		return event._phase == "Runoff"
+	end)
+end
+
+local function voteFor(event: any, context: EventTypes.EventContext, voter: string, target: string): boolean
+	local card = context.GetCard(target)
+	assert(card, "Target card missing")
+	return event:_submit(context, voter, card.UserId)
+end
+
+local function voteCount(sent: { SentState }, kind: string): number
+	local count = 0
+	for _, item in sent do
+		if item.Payload.Kind == kind then
+			count += 1
+		end
+	end
+	return count
+end
+
+local function voteTally(reveal: any, userId: number): number?
+	for _, record in reveal.Tally do
+		if record.UserId == userId then
+			return record.Votes
+		end
+	end
+	return nil
+end
+
+local function twoWayTie(event: any, context: EventTypes.EventContext)
+	local ids = event._candidates
+	assert(#ids >= 5, "Tie fixture needs five candidates")
+	-- Four ballots create a 2:2 tie without any self-vote.
+	assert(voteFor(event, context, ids[3], ids[1]))
+	assert(voteFor(event, context, ids[4], ids[1]))
+	assert(voteFor(event, context, ids[1], ids[2]))
+	assert(voteFor(event, context, ids[5], ids[2]))
+end
+
+function scenarios.VoteOffCandidateSet()
+	local participant = voteRound(nil, function(_, event, context)
+		assert(#event._candidates == Config.Match.MinimumPlayers, "Candidate set omitted an alive voter")
+		assert(
+			table.concat(event._candidates, ",") == table.concat(context.GetAliveIds(), ","),
+			"Candidate order changed"
+		)
+		for index, id in event._candidates do
+			local card = context.GetCard(id)
+			assert(card and event._cards[index].UserId == card.UserId, "Candidate card was not cached in order")
+		end
+	end)
+	local started = stateMessage(participant.Sent, "Started")
+	assert(started and started.Role == "Participant" and #started.Participants == 6, "Participant Started wrong")
+	assert(voteCount(participant.Sent, "Started") == 1, "Participant received duplicate Started")
+	local observer = voteRound(function(value)
+		assert(value.Players:Eliminate(value.RealId, "Harness observer"))
+		assert(value.Players:SetSpectating(value.RealId))
+	end, nil)
+	started = stateMessage(observer.Sent, "Started")
+	assert(started and started.Role == "Observer" and #started.Participants == 5, "Observer Started wrong")
+	assert(voteCount(observer.Sent, "Started") == 1, "Observer received duplicate Started")
+	local belowEntry = voteRound(function(value)
+		assert(value.Players:Eliminate("test:01", "Harness entry gate"))
+		assert(value.Players:Eliminate("test:02", "Harness entry gate"))
+	end, nil)
+	assert(
+		#belowEntry.Event._candidates == 0 and not stateMessage(belowEntry.Sent, "Started"),
+		"Entry gate armed below five"
+	)
+end
+
+function scenarios.VoteOffSelfVoteRejected()
+	local round = voteRound(nil, function(_, event, context, sent)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(not voteFor(event, context, ids[1], ids[1]), "First-round self-vote accepted")
+		assert(voteCount(sent, "Locked") == 0, "Self-vote broadcast a lock")
+		twoWayTie(event, context)
+		runoffWindow(event)
+		local before = voteCount(sent, "Locked")
+		assert(not voteFor(event, context, ids[1], ids[1]), "Runoff self-vote accepted")
+		assert(voteCount(sent, "Locked") == before, "Runoff self-vote broadcast a lock")
+	end)
+	assert(stateMessage(round.Sent, "Runoff"), "Self-vote fixture missed runoff")
+end
+
+function scenarios.VoteOffValidVote()
+	local round = voteRound(nil, function(_, event, context, sent)
+		voteWindow(event)
+		assert(voteFor(event, context, event._candidates[2], event._candidates[1]), "Valid ballot rejected")
+		local locked = stateMessage(sent, "Locked")
+		assert(locked and locked.LockedCount == 1, "Valid ballot did not broadcast count one")
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Valid ballot did not resolve")
+end
+
+function scenarios.VoteOffFirstVoteFinal()
+	local round = voteRound(nil, function(_, event, context, sent)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[2], ids[1]))
+		assert(not voteFor(event, context, ids[2], ids[3]), "Duplicate ballot accepted")
+		assert(event._ballots[ids[2]] == ids[1], "Duplicate replaced the first ballot")
+		assert(voteCount(sent, "Locked") == 1, "Duplicate ballot broadcast another lock")
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and voteTally(reveal, round.Event._cards[1].UserId) == 1, "First ballot did not stand")
+end
+
+function scenarios.VoteOffAbstention()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		assert(voteFor(event, context, event._candidates[2], event._candidates[1]))
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and voteTally(reveal, round.Event._cards[1].UserId) == 1, "Abstention assigned a default ballot")
+	local total = 0
+	for _, record in reveal.Tally do
+		total += record.Votes
+	end
+	assert(total == 1, "Silent voters received ballots")
+end
+
+function scenarios.VoteOffZeroVotes()
+	local round = voteRound(nil, nil)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "NoContest" and #reveal.EliminatedUserIds == 0, "Zero votes eliminated")
+	assert(#reveal.Tally == 6 and voteCount(round.Sent, "Runoff") == 0, "Zero votes triggered runoff")
+	for _, record in reveal.Tally do
+		assert(record.Votes == 0, "Zero-vote tally contains a ballot")
+	end
+	assert(stateMessage(round.Sent, "Ended"), "Zero-vote event did not end")
+end
+
+function scenarios.VoteOffAllVotedEarlyResolve()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		for index = 2, #ids do
+			assert(voteFor(event, context, ids[index], ids[1]))
+		end
+		assert(voteFor(event, context, ids[1], ids[2]))
+	end)
+	local suspense = stateMessage(round.Sent, "Suspense")
+	assert(suspense and suspense.SuspenseUntil < round.Event._voteDeadline, "All-voted round waited out deadline")
+end
+
+function scenarios.VoteOffClearPlurality()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		for index = 3, 5 do
+			assert(voteFor(event, context, ids[index], ids[1]))
+		end
+		assert(voteFor(event, context, ids[1], ids[2]))
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	local ids = round.Event._candidates
+	assert(reveal and reveal.Outcome == "Resolved", "Plurality did not resolve")
+	assert(voteTally(reveal, round.Event._cards[1].UserId) == 3, "Leading total wrong")
+	assert(voteTally(reveal, round.Event._cards[2].UserId) == 1, "Second total wrong")
+	assert(round.EndingPlayers[ids[1]].EliminationReason == VoteCopy.EliminationReasons.VotedOut, "Wrong reason")
+end
+
+function scenarios.VoteOffUnanimous()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		-- The target abstains because self-voting is forbidden; every cast ballot agrees.
+		for index = 2, #ids do
+			assert(voteFor(event, context, ids[index], ids[1]))
+		end
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and voteTally(reveal, round.Event._cards[1].UserId) == 5, "Unanimous ballots not counted")
+	assert(#reveal.EliminatedUserIds == 1, "Unanimous result did not eliminate target")
+end
+
+function scenarios.VoteOffTwoWayTie()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		twoWayTie(event, context)
+	end)
+	local runoff = stateMessage(round.Sent, "Runoff")
+	assert(runoff and #runoff.Candidates == 2 and voteCount(round.Sent, "Runoff") == 1, "Two-way runoff wrong")
+	assert(runoff.Candidates[1].UserId == round.Event._cards[1].UserId, "First tied identity wrong")
+	assert(runoff.Candidates[2].UserId == round.Event._cards[2].UserId, "Second tied identity wrong")
+end
+
+function scenarios.VoteOffLargeTie()
+	for _, tieSize in { 4, 5 } do
+		local round = voteRound(function(value)
+			assert(value.Players:Eliminate("test:05", "Harness five-candidate tie"))
+		end, function(_, event, context)
+			voteWindow(event)
+			local ids = event._candidates
+			assert(#ids == 5, "Large tie fixture has wrong size")
+			for index = 1, tieSize do
+				local targetIndex = if index == tieSize then 1 else index + 1
+				assert(voteFor(event, context, ids[index], ids[targetIndex]))
+			end
+		end)
+		local runoff = stateMessage(round.Sent, "Runoff")
+		assert(runoff and #runoff.Candidates == tieSize, "Large tie was capped")
+	end
+end
+
+function scenarios.VoteOffRunoffResolves()
+	local round = voteRound(nil, function(_, event, context, sent)
+		voteWindow(event)
+		twoWayTie(event, context)
+		runoffWindow(event)
+		assert(next(event._ballots) == nil, "First-round ballots carried into runoff")
+		assert(voteFor(event, context, event._candidates[3], event._candidates[1]))
+		local runoff = stateMessage(sent, "Runoff")
+		assert(runoff and runoff.VoteDeadline == event._runoffDeadline, "Runoff deadline wrong")
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "Resolved" and #reveal.Tally == 2, "Runoff did not resolve")
+	assert(voteTally(reveal, round.Event._cards[1].UserId) == 1, "Runoff tally carried first ballots")
+	assert(
+		round.EndingPlayers[round.Event._candidates[1]].EliminationReason == VoteCopy.EliminationReasons.VotedOut,
+		"Runoff loser wrong"
+	)
+end
+
+function scenarios.VoteOffRunoffRepeatTie()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		twoWayTie(event, context)
+		runoffWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[3], ids[1]))
+		assert(voteFor(event, context, ids[4], ids[2]))
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "NoContest" and #reveal.EliminatedUserIds == 0, "Repeat tie eliminated")
+	assert(voteCount(round.Sent, "Runoff") == 1 and stateMessage(round.Sent, "Ended"), "Second runoff or missing Ended")
+end
+
+function scenarios.VoteOffRunoffZeroVotes()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		twoWayTie(event, context)
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "NoContest" and #reveal.EliminatedUserIds == 0, "Empty runoff eliminated")
+	assert(voteCount(round.Sent, "Runoff") == 1, "Empty runoff retried")
+	for _, record in reveal.Tally do
+		assert(record.Votes == 0, "First-round ballot carried into empty runoff")
+	end
+end
+
+function scenarios.VoteOffTiedCandidateVotes()
+	local round = voteRound(nil, function(_, event, context, sent)
+		voteWindow(event)
+		twoWayTie(event, context)
+		runoffWindow(event)
+		local ids = event._candidates
+		local before = voteCount(sent, "Locked")
+		assert(voteFor(event, context, ids[1], ids[2]), "Tied candidate could not vote for the other")
+		assert(voteFor(event, context, ids[2], ids[1]), "Other tied candidate could not vote")
+		assert(voteCount(sent, "Locked") == before + 2, "Runoff candidate votes did not lock")
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Tied-candidate runoff did not reveal")
+end
+
+function scenarios.VoteOffRunoffAllVotedEarly()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		twoWayTie(event, context)
+		runoffWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[1], ids[2]))
+		for index = 2, #ids do
+			assert(voteFor(event, context, ids[index], ids[1]))
+		end
+	end)
+	local suspense = stateMessage(round.Sent, "Suspense")
+	assert(suspense and suspense.SuspenseUntil < round.Event._runoffDeadline, "All-voted runoff waited out deadline")
+end
+
+function scenarios.VoteOffBelowMinimumAfterEntry()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		value.Players:RemoveParticipant(ids[5])
+		value.Players:RemoveParticipant(ids[6])
+		assert(#context.GetAliveIds() == 4, "Post-entry roster did not fall below five")
+		assert(voteFor(event, context, ids[3], ids[2]), "Post-entry vote was rejected")
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "Resolved", "Post-entry roster drop aborted Vote-Off")
+	assert(
+		#reveal.AbsentUserIds == 2 and reveal.EliminatedUserIds[1] == round.Event._cards[2].UserId,
+		"Post-entry result wrong"
+	)
+end
+
+function scenarios.VoteOffCandidateGoneBeforeVote()
+	local round = voteRound(nil, function(value, event, context, sent)
+		voteWindow(event)
+		local ids = event._candidates
+		local targetUserId = event._cards[2].UserId
+		value.Players:RemoveParticipant(ids[2])
+		assert(not event:_submit(context, ids[3], targetUserId), "Departed candidate accepted a new ballot")
+		assert(voteCount(sent, "Locked") == 0, "Departed target produced a lock")
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(
+		reveal and reveal.Outcome == "NoContest" and reveal.AbsentUserIds[1] == round.Event._cards[2].UserId,
+		"Pre-vote candidate departure wrong"
+	)
+end
+
+function scenarios.VoteOffVoterDisconnectBeforeVote()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		value.Players:RemoveParticipant(ids[6])
+		assert(voteFor(event, context, ids[3], ids[2]))
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "Resolved", "Pre-vote departure aborted the event")
+	assert(reveal.AbsentUserIds[1] == round.Event._cards[6].UserId, "Pre-vote absent identity lost")
+	assert(voteTally(reveal, round.Event._cards[2].UserId) == 1, "Departure created a ballot")
+end
+
+function scenarios.VoteOffVoterDisconnectAfterVote()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[3], ids[2]))
+		assert(voteFor(event, context, ids[4], ids[5]))
+		value.Players:RemoveParticipant(ids[3])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and voteTally(reveal, round.Event._cards[2].UserId) == 0, "Departed ballot was counted")
+	assert(voteTally(reveal, round.Event._cards[5].UserId) == 1, "Remaining ballot was lost")
+	assert(
+		round.EndingPlayers[round.Event._candidates[5]].EliminationReason == VoteCopy.EliminationReasons.VotedOut,
+		"Recomputed loser wrong"
+	)
+end
+
+function scenarios.VoteOffCandidateDisconnect()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[3], ids[2]))
+		value.Players:RemoveParticipant(ids[2])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "NoContest", "Departed target retained votes")
+	assert(reveal.AbsentUserIds[1] == round.Event._cards[2].UserId, "Departed target identity lost")
+	assert(
+		voteTally(reveal, round.Event._cards[2].UserId) == nil and #reveal.EliminatedUserIds == 0,
+		"Departed target eliminated"
+	)
+end
+
+function scenarios.VoteOffLeadingCandidateDisconnect()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[3], ids[2]))
+		assert(voteFor(event, context, ids[4], ids[2]))
+		assert(voteFor(event, context, ids[6], ids[5]))
+		value.Players:RemoveParticipant(ids[2])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.Outcome == "Resolved", "Leading departure aborted tally")
+	assert(reveal.EliminatedUserIds[1] == round.Event._cards[5].UserId, "Leading departure did not recompute")
+end
+
+function scenarios.VoteOffTiedCandidateDisconnect()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		twoWayTie(event, context)
+		value.Players:RemoveParticipant(ids[2])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and reveal.EliminatedUserIds[1] == round.Event._cards[1].UserId, "Tie departure not recomputed")
+	assert(voteCount(round.Sent, "Runoff") == 0, "Departed tied candidate entered runoff")
+end
+
+function scenarios.VoteOffDisconnectDuringRunoff()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		twoWayTie(event, context)
+		runoffWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[3], ids[1]))
+		assert(voteFor(event, context, ids[4], ids[2]))
+		value.Players:RemoveParticipant(ids[3])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(
+		reveal and reveal.Outcome == "Resolved" and reveal.EliminatedUserIds[1] == round.Event._cards[2].UserId,
+		"Runoff departure not discarded"
+	)
+	assert(voteTally(reveal, round.Event._cards[1].UserId) == 0, "Departed runoff ballot counted")
+end
+
+function scenarios.VoteOffDisconnectDuringSuspense()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[3], ids[2]))
+		awaitCondition(function()
+			return event._phase == "Suspense"
+		end)
+		value.Players:RemoveParticipant(ids[2])
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(
+		reveal and reveal.Outcome == "NoContest" and #reveal.EliminatedUserIds == 0,
+		"Suspense departure not applied"
+	)
+	assert(reveal.AbsentUserIds[1] == round.Event._cards[2].UserId, "Suspense absent identity lost")
+end
+
+function scenarios.VoteOffRevealOrdering()
+	local observedSent: { SentState }? = nil
+	local round = voteRound(function(value)
+		local original = value.Players.Eliminate
+		rawset(value.Players :: any, "Eliminate", function(self: PlayerStateService.Service, id: string, reason: string)
+			assert(observedSent and stateMessage(observedSent, "Revealed"), "Elimination preceded Vote-Off reveal")
+			return original(self, id, reason)
+		end)
+	end, function(_, event, context, sent)
+		observedSent = sent
+		voteWindow(event)
+		assert(voteFor(event, context, event._candidates[3], event._candidates[2]))
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Vote-Off reveal missing")
+end
+
+function scenarios.VoteOffCancellation()
+	local round = voteRound(nil, function(value, event, context, sent)
+		voteWindow(event)
+		local targetUserId = event._cards[2].UserId
+		manager(value):Stop("Cancel Vote-Off")
+		assert(not event:_submit(context, event._candidates[3], targetUserId), "Cancelled vote accepted")
+		awaitCondition(function()
+			return stateMessage(sent, "Ended") ~= nil
+		end)
+	end)
+	assert(round.Event._cleaned and net._scope == nil, "Cancellation leaked scope")
+	assert(
+		voteCount(round.Sent, "Ended") == 1 and not stateMessage(round.Sent, "Revealed"),
+		"Cancellation traffic wrong"
+	)
+	for _, record in round.EndingPlayers do
+		assert(record.EliminationReason == nil, "Cancellation eliminated contestant")
+	end
+end
+
+function scenarios.VoteOffCleanupIdempotent()
+	local event = VoteOff.Create()
+	local broadcasts = 0
+	local context = { Net = {
+		Broadcast = function()
+			broadcasts += 1
+		end,
+	} }
+	event:Cleanup(context :: any)
+	event:Cleanup(context :: any)
+	assert(broadcasts == 1, "Vote-Off Cleanup broadcast twice")
+end
+
+function scenarios.VoteOffTimeoutBudget()
+	local function check(profile: {
+		AnnounceSeconds: number,
+		VoteSeconds: number,
+		RunoffSeconds: number,
+		SuspenseSeconds: number,
+		RevealSeconds: number,
+		TimeoutBufferSeconds: number,
+		TimeoutSeconds: number,
+	})
+		local phases = profile.AnnounceSeconds
+			+ profile.VoteSeconds
+			+ profile.RunoffSeconds
+			+ profile.SuspenseSeconds
+			+ profile.RevealSeconds
+		assert(profile.TimeoutSeconds == phases + profile.TimeoutBufferSeconds, "Vote-Off timeout is not derived")
+		assert(profile.TimeoutSeconds > phases, "Vote-Off timeout has no buffer")
+	end
+	check(Config.Events.VoteOff)
+	check(Config.Debug.VoteOff)
+end
+
+function scenarios.VoteOffProfileIsolation()
+	local registry = EventRegistry.new()
+	assert(not registry:IsStudioHarness(), "Production registry entered test profile")
+	local event: any = VoteOff.Create()
+	local ids = { "test:01", "test:02", "test:03", "test:04", "test:05" }
+	local cards: { [string]: EventProtocol.ParticipantCard } = {}
+	for index, id in ids do
+		cards[id] = { UserId = -index, DisplayName = id }
+	end
+	local context: EventTypes.EventContext = {
+		MatchId = 1,
+		Round = 1,
+		Random = Random.new(Config.Debug.RandomSeed),
+		TestProfile = registry:IsStudioHarness(),
+		GetAliveIds = function()
+			return table.clone(ids)
+		end,
+		GetInMatchIds = function()
+			return {}
+		end,
+		GetCard = function(id)
+			return cards[id]
+		end,
+		GetPlayer = function()
+			return nil
+		end,
+		GetParticipantId = function()
+			return nil
+		end,
+		HoldPresentation = function()
+			error("Vote-Off requested a presentation hold")
+		end,
+		Eliminate = function()
+			return false
+		end,
+		IsCancelled = function()
+			return false
+		end,
+		Wait = function()
+			return true
+		end,
+		Log = function() end,
+		Net = { SendTo = function() end, Broadcast = function() end, OnInput = function() end },
+	}
+	local now = workspace:GetServerTimeNow()
+	event:Start(context)
+	assert(
+		math.abs((event._announceUntil - now) - Config.Events.VoteOff.AnnounceSeconds) < Config.Match.ActivePollSeconds,
+		"Production announce timing lost"
+	)
+	assert(event._voteDeadline - event._announceUntil == Config.Events.VoteOff.VoteSeconds, "Debug vote timing leaked")
+	assert(VoteOff.TimeoutSeconds == Config.Events.VoteOff.TimeoutSeconds, "Production timeout changed")
+	event:Cleanup(context)
+end
+
+function scenarios.VoteOffNoHold()
+	local round = voteRound(nil, function(value)
+		local token = manager(value)._active
+		assert(token and token.HoldSeconds == 0, "Vote-Off declared presentation hold")
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "No-hold round did not resolve")
+end
+
+function scenarios.VoteOffBallotPrivacy()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		assert(voteFor(event, context, event._candidates[3], event._candidates[2]))
+	end)
+	local sawLock = false
+	for _, item in round.Sent do
+		local payload = item.Payload
+		if payload.Kind == "Revealed" then
+			break
+		end
+		assert(
+			payload.TargetUserId == nil and payload.Tally == nil and payload.Choices == nil,
+			"Pre-reveal ballot leaked"
+		)
+		if payload.Kind == "Locked" then
+			sawLock = true
+			for key in payload do
+				assert(
+					key == "Kind"
+						or key == "EventId"
+						or key == "InstanceId"
+						or key == "MatchId"
+						or key == "Round"
+						or key == "LockedCount",
+					"Locked carried private data"
+				)
+			end
+		end
+	end
+	assert(sawLock, "Privacy scenario did not receive a lock")
+end
+
+function scenarios.VoteOffAggregateTallyOnly()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		assert(voteFor(event, context, event._candidates[3], event._candidates[2]))
+	end)
+	local reveal = stateMessage(round.Sent, "Revealed")
+	assert(reveal and #reveal.Tally == 6 and reveal.Choices == nil, "Aggregate tally missing or ballot-like")
+	for index, record in reveal.Tally do
+		assert(record.UserId == round.Event._cards[index].UserId, "Tally order changed")
+		local fields = 0
+		for key in record do
+			assert(key == "UserId" or key == "Votes", "Tally record leaked a ballot field")
+			fields += 1
+		end
+		assert(fields == 2 and typeof(record.Votes) == "number", "Tally record shape changed")
+	end
+	assert(
+		reveal.TargetUserId == nil and reveal.VoterId == nil and reveal.Ballots == nil,
+		"Reveal leaked voter mapping"
+	)
+end
+
+function scenarios.VoteOffTargetForgery()
+	local round = voteRound(nil, function(value, event, context, sent)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(not event:_submit(context, ids[3], 123456789), "Fabricated target accepted")
+		local late = value.Players:AddSimulatedParticipant("test:late")
+		local lateCard = value.Players:GetCard(late)
+		assert(lateCard and not event:_submit(context, ids[3], lateCard.UserId), "Non-candidate target accepted")
+		assert(voteCount(sent, "Locked") == 0, "Forged target changed progress")
+		twoWayTie(event, context)
+		runoffWindow(event)
+		assert(not voteFor(event, context, ids[4], ids[3]), "Non-runoff candidate accepted")
+	end)
+	assert(stateMessage(round.Sent, "Runoff"), "Forgery fixture missed runoff")
+end
+
+function scenarios.VoteOffStaleTarget()
+	local round = voteRound(nil, function(_, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(voteFor(event, context, ids[6], ids[3]), "First-round target rejected")
+		twoWayTie(event, context)
+		runoffWindow(event)
+		assert(not voteFor(event, context, ids[6], ids[3]), "Previous-round target accepted in runoff")
+	end)
+	assert(stateMessage(round.Sent, "Runoff"), "Stale-target fixture missed runoff")
+end
+
+function scenarios.VoteOffIneligibleTarget()
+	local round = voteRound(nil, function(value, event, context)
+		voteWindow(event)
+		local ids = event._candidates
+		assert(value.Players:Eliminate(ids[2], "Harness ineligible target"))
+		assert(not voteFor(event, context, ids[4], ids[2]), "Eliminated target accepted")
+		assert(value.Players:SetSpectating(ids[2]))
+		assert(not voteFor(event, context, ids[4], ids[2]), "Spectating target accepted")
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Ineligible-target round did not finish")
+end
+
+function scenarios.VoteOffMalformedTarget()
+	local id = "harness:malformed"
+	for _, target in { "test:01", 1.25, math.huge, -math.huge, 0 / 0, Players:GetPlayers()[1] } :: { unknown } do
+		assert(
+			EventProtocol.ValidateInput({ InstanceId = id, Action = "Vote", TargetUserId = target }) == nil,
+			"Malformed vote target accepted"
+		)
+	end
+	assert(EventProtocol.ValidateInput({ InstanceId = id, Action = "Vote" }) == nil, "Missing vote target accepted")
+end
+
+function scenarios.VoteOffUnknownExtras()
+	local round = voteRound(nil, function(value, event, context, sent)
+		voteWindow(event)
+		local player = Players:GetPlayers()[1]
+		local card = context.GetCard(event._candidates[2])
+		assert(card and net._scope, "Vote scope missing")
+		local raw = {
+			InstanceId = net._scope.InstanceId,
+			Action = "Vote",
+			TargetUserId = card.UserId,
+			Target = event._candidates[3],
+			Outcome = "Resolved",
+			Timer = 999,
+			Evil = player,
+		}
+		local sanitized = EventProtocol.ValidateInput(raw)
+		assert(sanitized and sanitized ~= raw and sanitized.Action == "Vote", "Vote was not sanitized")
+		local fields = 0
+		for key in sanitized do
+			assert(key == "InstanceId" or key == "Action" or key == "TargetUserId", "Extra vote field survived")
+			fields += 1
+		end
+		assert(fields == 3 and sanitized.TargetUserId == card.UserId, "Known vote field lost")
+		net:_receive(player, raw)
+		assert(event._ballots[value.RealId] == event._candidates[2], "Extra changed the authenticated ballot")
+		assert(voteCount(sent, "Locked") == 1, "Valid vote with extras was not accepted once")
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Extras scenario did not resolve")
+end
+
+function scenarios.VoteOffStaleInstance()
+	local round = voteRound(nil, function(value, event, context, sent)
+		voteWindow(event)
+		local card = context.GetCard(event._candidates[2])
+		assert(card, "Target card missing")
+		net:_receive(
+			Players:GetPlayers()[1],
+			{ InstanceId = "previous:round", Action = "Vote", TargetUserId = card.UserId }
+		)
+		assert(event._ballots[value.RealId] == nil and voteCount(sent, "Locked") == 0, "Stale instance voted")
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Stale-instance round did not finish")
+end
+
+function scenarios.VoteOffWrongScope()
+	withNetScope(function(_, player, scope)
+		local dispatched = 0
+		scope.Handler = function()
+			dispatched += 1
+		end
+		local vote = { InstanceId = "wrong:scope", Action = "Vote", TargetUserId = -1 }
+		net:_receive(player, vote)
+		assert(dispatched == 0, "Wrong scope dispatched Vote")
+		net:ReleaseScope(scope.InstanceId)
+		vote.InstanceId = scope.InstanceId
+		net:_receive(player, vote)
+		assert(dispatched == 0, "Released scope dispatched Vote")
+	end)
+end
+
+function scenarios.VoteOffObserverSubmission()
+	local round = voteRound(function(value)
+		assert(value.Players:Eliminate(value.RealId, "Harness observer"))
+		assert(value.Players:SetSpectating(value.RealId))
+	end, function(value, event, context, sent)
+		voteWindow(event)
+		local target = context.GetCard(event._candidates[1])
+		assert(target and net._scope, "Observer test target missing")
+		net:_receive(
+			Players:GetPlayers()[1],
+			{ InstanceId = net._scope.InstanceId, Action = "Vote", TargetUserId = target.UserId }
+		)
+		assert(not event:_submit(context, value.RealId, target.UserId), "Spectator voted directly")
+		local lobby = value.Players:AddSimulatedParticipant("test:late")
+		assert(not event:_submit(context, lobby, target.UserId), "Lobby participant voted")
+		assert(next(event._ballots) == nil and voteCount(sent, "Locked") == 0, "Observer changed ballots")
+	end)
+	local started = stateMessage(round.Sent, "Started")
+	assert(started and started.Role == "Observer", "Observer role lost")
+end
+
+function scenarios.VoteOffWindowGuards()
+	local round = voteRound(nil, function(_, event, context)
+		local ids = event._candidates
+		assert(not voteFor(event, context, ids[3], ids[2]), "Announce vote accepted")
+		voteWindow(event)
+		event._voteDeadline = workspace:GetServerTimeNow()
+		assert(not voteFor(event, context, ids[3], ids[2]), "Expired vote accepted")
+		awaitCondition(function()
+			return event._phase == "Suspense"
+		end)
+		assert(not voteFor(event, context, ids[3], ids[2]), "Suspense vote accepted")
+		awaitCondition(function()
+			return event._phase == "Reveal"
+		end)
+		assert(not voteFor(event, context, ids[3], ids[2]), "Reveal vote accepted")
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Window guard round did not reveal")
+end
+
+function scenarios.VoteOffRateLimit()
+	local round = voteRound(nil, function(value, event, context, sent)
+		voteWindow(event)
+		local player = Players:GetPlayers()[1]
+		local card = context.GetCard(event._candidates[2])
+		assert(card and net._scope, "Rate-limit scope missing")
+		for _ = 1, Config.Net.InputBurst * 3 do
+			net:_receive(player, { InstanceId = "stale:rate", Action = "Vote", TargetUserId = card.UserId })
+		end
+		local valid = { InstanceId = net._scope.InstanceId, Action = "Vote", TargetUserId = card.UserId }
+		net:_receive(player, valid)
+		assert(event._ballots[value.RealId] == nil, "Rate-limited ballot was accepted")
+		task.wait(1 / Config.Net.MaxInputsPerSecond + Config.Match.ActivePollSeconds)
+		net:_receive(player, valid)
+		assert(event._ballots[value.RealId] == event._candidates[2], "Refilled bucket rejected valid Vote")
+		assert(
+			voteCount(sent, "Locked") == 1 and net._inputConnection and net._inputConnection.Connected,
+			"Rate-limit recovery failed"
+		)
+	end)
+	assert(stateMessage(round.Sent, "Revealed"), "Rate-limit round did not resolve")
+end
+
+function scenarios.EventCrossActionIsolation()
+	local vote = voteRound(nil, function(value, event, context, sent)
+		voteWindow(event)
+		assert(net._scope, "Vote scope missing")
+		net._scope.Handler(value.RealId, { InstanceId = net._scope.InstanceId, Action = "Choose", Choice = "Split" })
+		assert(next(event._ballots) == nil and voteCount(sent, "Locked") == 0, "Choose reached Vote-Off ballots")
+		assert(voteFor(event, context, event._candidates[3], event._candidates[2]))
+	end)
+	assert(stateMessage(vote.Sent, "Revealed"), "Cross-action Vote-Off round did not finish")
+	local split = splitRound(splitObserver, function(_, event, context, sent)
+		splitDecision(event)
+		assert(net._scope, "Split scope missing")
+		net._scope.Handler(
+			event._selected[1],
+			{ InstanceId = net._scope.InstanceId, Action = "Vote", TargetUserId = -1 }
+		)
+		assert(next(event._choices) == nil and voteCount(sent, "Locked") == 0, "Vote reached Split choices")
+		assert(splitSubmit(event, context, event._selected[1], "Split"))
+		assert(splitSubmit(event, context, event._selected[2], "Split"))
+	end)
+	assert(stateMessage(split.Sent, "Revealed"), "Cross-action Split round did not finish")
 end
 
 releaseFixture = function()
