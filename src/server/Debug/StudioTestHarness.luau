@@ -2993,6 +2993,149 @@ function scenarios.EventCrossActionIsolation()
 	assert(stateMessage(split.Sent, "Revealed"), "Cross-action Split round did not finish")
 end
 
+local function productionRegistry(): EventRegistry.Registry
+	local registry = EventRegistry.new()
+	registry:Register(SplitOrSteal)
+	registry:Register(VoteOff)
+	return registry
+end
+
+local function assertEventIds(eligible: { EventTypes.Definition }, expected: { string })
+	assert(#eligible == #expected, "Unexpected eligible event count")
+	for index, id in expected do
+		assert(eligible[index].Id == id, "Unexpected eligible event or Id order")
+	end
+end
+
+function scenarios.TwoEventAlternation()
+	local registry = productionRegistry()
+	for _, count in { 5, 6 } do
+		assertEventIds(registry:GetEligible(nil, count), { "SplitOrSteal", "VoteOff" })
+		assertEventIds(registry:GetEligible("SplitOrSteal", count), { "VoteOff" })
+		assertEventIds(registry:GetEligible("VoteOff", count), { "SplitOrSteal" })
+	end
+	local random = Random.new(Config.Debug.RandomSeed)
+	local previous: string? = nil
+	local seen: { [string]: boolean } = {}
+	for _ = 1, 20 do
+		local selected = registry:Select(previous, 6, random)
+		assert(selected, "Two-event selection returned nil")
+		assert(selected.Id == "SplitOrSteal" or selected.Id == "VoteOff", "Unexpected production event")
+		assert(selected.Id ~= previous, "Two-event selection repeated its predecessor")
+		seen[selected.Id] = true
+		previous = selected.Id
+	end
+	assert(seen.SplitOrSteal and seen.VoteOff, "Selection did not alternate through both events")
+
+	local value = fixture()
+	value.Registry:Register(SplitOrSteal)
+	value.Registry:Register(VoteOff)
+	local sequence: { string } = {}
+	local aliveSnapshots: { { string } } = {}
+	start(value, function(snapshot)
+		if snapshot.State == State.EventStarting then
+			assert(snapshot.EventId, "EventStarting has no EventId")
+			local alive = value.Players:GetAliveIds()
+			table.insert(sequence, snapshot.EventId)
+			table.insert(aliveSnapshots, table.clone(alive))
+			assert(#alive == 6, "No-input alternation unexpectedly lost a contestant")
+			if #sequence == 4 then
+				manager(value):Stop("Alternation proven")
+			end
+		end
+	end)
+	awaitCondition(function()
+		return not manager(value):GetDebugSnapshot().LoopActive
+	end)
+	assert(#sequence == 4, "Expected exactly four EventStarting transitions")
+	table.clear(seen)
+	for index, id in sequence do
+		assert(id == "SplitOrSteal" or id == "VoteOff", "Unexpected round event")
+		assert(#aliveSnapshots[index] == 6, "Alternation changed the alive count")
+		if index > 1 then
+			assert(id ~= sequence[index - 1], "Consecutive rounds did not strictly alternate")
+		end
+		seen[id] = true
+	end
+	assert(seen.SplitOrSteal and seen.VoteOff, "Rounds did not alternate through both events")
+end
+
+function scenarios.EligibilityDivergenceByAliveCount()
+	local registry = productionRegistry()
+	for _, count in { 4, 3, 2 } do
+		assertEventIds(registry:GetEligible(nil, count), { "SplitOrSteal" })
+	end
+	assertEventIds(registry:GetEligible(nil, 1), {})
+	assertEventIds(registry:GetEligible("VoteOff", 4), { "SplitOrSteal" })
+	assertEventIds(registry:GetEligible(nil, 5), { "SplitOrSteal", "VoteOff" })
+
+	local random = Random.new(Config.Debug.RandomSeed)
+	for _, count in { 2, 3, 4 } do
+		for _ = 1, 50 do
+			local selected = registry:Select(nil, count, random)
+			assert(selected and selected.Id == "SplitOrSteal", "Selection below five was not SplitOrSteal")
+			local repeated = registry:Select("SplitOrSteal", count, random)
+			assert(repeated and repeated.Id == "SplitOrSteal", "Fallback below five was not SplitOrSteal")
+		end
+	end
+end
+
+function scenarios.SoleEligibleFallbackWithTwoRegistered()
+	local registry = productionRegistry()
+	for _, count in { 4, 3, 2 } do
+		assertEventIds(registry:GetEligible("SplitOrSteal", count), { "SplitOrSteal" })
+	end
+	local random = Random.new(Config.Debug.RandomSeed)
+	for _ = 1, 20 do
+		local selected = registry:Select("SplitOrSteal", 4, random)
+		assert(selected and selected.Id == "SplitOrSteal", "Sole eligible production event did not repeat")
+	end
+	assertEventIds(registry:GetEligible("SplitOrSteal", 5), { "VoteOff" })
+end
+
+function scenarios.ProductionRegistrationContractVoteOff()
+	local registry = productionRegistry()
+	assert(VoteOff.Id == "VoteOff", "Vote-Off production Id changed")
+	assert(VoteOff.MinParticipants == 5, "Vote-Off production minimum changed")
+	local profile = Config.Events.VoteOff
+	assert(VoteOff.MinParticipants == profile.MinParticipants, "Vote-Off minimum differs from config")
+	assert(VoteOff.StudioOnly == nil, "Vote-Off became Studio-only")
+	assert(VoteOff.TimeoutSeconds == profile.TimeoutSeconds, "Vote-Off timeout differs from config")
+	assert(
+		profile.TimeoutSeconds
+			== profile.AnnounceSeconds
+				+ profile.VoteSeconds
+				+ profile.RunoffSeconds
+				+ profile.SuspenseSeconds
+				+ profile.RevealSeconds
+				+ profile.TimeoutBufferSeconds,
+		"Vote-Off timeout lost its component sum"
+	)
+	assert(profile.TimeoutSeconds == 40, "Vote-Off production timeout changed")
+	local duplicateOk, duplicateError = pcall(function()
+		registry:Register(VoteOff)
+	end)
+	assert(not duplicateOk, "Duplicate Vote-Off registration succeeded")
+	assert(string.find(tostring(duplicateError), "Duplicate event ID", 1, true), "Unexpected duplicate rejection")
+	local debugOk, debugError = pcall(function()
+		registry:Register(DebugEvent)
+	end)
+	assert(not debugOk, "DebugEvent entered production registry")
+	assert(
+		string.find(tostring(debugError), "Studio-only event requires explicit harness", 1, true),
+		"Unexpected DebugEvent rejection"
+	)
+	assertEventIds(registry:GetEligible(nil, 5), { "SplitOrSteal", "VoteOff" })
+	assertEventIds(registry:GetEligible(nil, 4), { "SplitOrSteal" })
+	for _, count in { 1, 2, 3, 4, 5, 6 } do
+		for _, event in registry:GetEligible(nil, count) do
+			assert(event.Id ~= DebugEvent.Id, "DebugEvent was production-eligible")
+			assert(not event.StudioOnly, "Studio-only event was production-eligible")
+		end
+	end
+	assert(VoteOff.Create() ~= VoteOff.Create(), "Vote-Off factory reused an event instance")
+end
+
 releaseFixture = function()
 	if not currentFixture then
 		return
