@@ -16,7 +16,9 @@ local SUBTITLE_RESERVE = 72
 local PANEL_BOTTOM_MARGIN = 12
 local REVEAL_TOP = 125
 local REVEAL_BOTTOM_PADDING = 6
-local REVEAL_LINE_HEIGHT = 20
+local REVEAL_ROW_HEIGHT = 20
+local REVEAL_ROW_GAP = 2
+local REVEAL_HEADLINE_ROWS = 2
 local REVEAL_PADDING = 8
 local MIN_REVEAL_HEIGHT = 55
 
@@ -33,8 +35,8 @@ export type Instance = typeof(setmetatable(
 		_status: TextLabel,
 		_countdown: TextLabel,
 		_revealFrame: ScrollingFrame,
-		_reveal: TextLabel,
-		_revealLineCount: number,
+		_revealHeadline: TextLabel,
+		_revealRows: { TextLabel },
 		_options: ScrollingFrame,
 		_optionButtons: { TextButton },
 		_optionConnections: { RBXScriptConnection },
@@ -96,18 +98,19 @@ function EventUi.new(): Instance
 	revealFrame.Position = UDim2.fromOffset(12, REVEAL_TOP)
 	revealFrame.Size = UDim2.new(1, -24, 0, MIN_REVEAL_HEIGHT)
 	revealFrame.CanvasSize = UDim2.fromOffset(0, 0)
-	revealFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	revealFrame.AutomaticCanvasSize = Enum.AutomaticSize.None
 	revealFrame.ScrollBarThickness = 6
 	revealFrame.BackgroundTransparency = 1
 	revealFrame.BorderSizePixel = 0
 	revealFrame.Visible = false
 	revealFrame.Parent = panel
 
-	local reveal = label("Reveal", revealFrame, 0, 0)
-	reveal.TextScaled = false
-	reveal.TextSize = 16
-	reveal.AutomaticSize = Enum.AutomaticSize.Y
-	reveal.Size = UDim2.new(1, -12, 0, 0)
+	local revealHeadline = label("RevealHeadline", revealFrame, 0, REVEAL_HEADLINE_ROWS * REVEAL_ROW_HEIGHT)
+	revealHeadline.TextWrapped = true
+	revealHeadline.TextScaled = false
+	revealHeadline.TextSize = 16
+	revealHeadline.AutomaticSize = Enum.AutomaticSize.None
+	revealHeadline.Size = UDim2.new(1, -12, 0, REVEAL_HEADLINE_ROWS * REVEAL_ROW_HEIGHT)
 
 	local self = setmetatable({
 		_gui = gui,
@@ -118,8 +121,8 @@ function EventUi.new(): Instance
 		_status = label("Status", panel, 66, 28),
 		_countdown = label("Countdown", panel, 96, 28),
 		_revealFrame = revealFrame,
-		_reveal = reveal,
-		_revealLineCount = 0,
+		_revealHeadline = revealHeadline,
+		_revealRows = {} :: { TextLabel },
 		_options = options,
 		_optionButtons = {} :: { TextButton },
 		_optionConnections = {} :: { RBXScriptConnection },
@@ -192,7 +195,7 @@ function EventUi._applyOptionLayout(self: Instance)
 	if count > 0 then
 		naturalPanel = PANEL_CHROME_HEIGHT + visibleHeight
 	elseif self._revealFrame.Visible then
-		local naturalReveal = self._revealLineCount * REVEAL_LINE_HEIGHT + REVEAL_PADDING
+		local naturalReveal = self._revealFrame.CanvasSize.Y.Offset + REVEAL_PADDING
 		local maxRevealAvailable = maxPanelHeight - REVEAL_TOP - REVEAL_BOTTOM_PADDING
 		local revealHeight =
 			math.clamp(naturalReveal, math.min(MIN_REVEAL_HEIGHT, maxRevealAvailable), maxRevealAvailable)
@@ -252,22 +255,30 @@ function EventUi.SetOptionsEnabled(self: Instance, enabled: boolean)
 end
 
 function EventUi.SetReveal(self: Instance, value: string?, rows: { string }?)
-	self._revealFrame.Visible = value ~= nil
-	self._revealFrame.CanvasPosition = Vector2.zero
-	if value == nil then
-		self._revealLineCount = 0
-		self._reveal.Text = ""
-		self:_applyOptionLayout()
-		return
+	for _, row in self._revealRows do
+		row:Destroy()
 	end
-	self._revealLineCount = 1 + (if rows then #rows else 0)
-	local lines = { value }
-	if rows then
-		for _, row in rows do
-			table.insert(lines, row)
+	table.clear(self._revealRows)
+
+	self._revealFrame.Visible = value ~= nil
+	self._revealHeadline.Text = value or ""
+	if value ~= nil and rows then
+		for index, textValue in rows do
+			local y = (REVEAL_HEADLINE_ROWS + index - 1) * (REVEAL_ROW_HEIGHT + REVEAL_ROW_GAP)
+			local row = label("RevealRow" .. tostring(index), self._revealFrame, y, REVEAL_ROW_HEIGHT)
+			row.TextWrapped = false
+			row.TextScaled = false
+			row.TextSize = 16
+			row.AutomaticSize = Enum.AutomaticSize.None
+			row.Size = UDim2.new(1, -12, 0, REVEAL_ROW_HEIGHT)
+			row.Text = textValue
+			table.insert(self._revealRows, row)
 		end
 	end
-	self._reveal.Text = table.concat(lines, "\n")
+	local slots = REVEAL_HEADLINE_ROWS + #self._revealRows
+	local canvasHeight = slots * REVEAL_ROW_HEIGHT + (slots - 1) * REVEAL_ROW_GAP
+	self._revealFrame.CanvasSize = UDim2.fromOffset(0, canvasHeight)
+	self._revealFrame.CanvasPosition = Vector2.zero
 	self:_applyOptionLayout()
 end
 
