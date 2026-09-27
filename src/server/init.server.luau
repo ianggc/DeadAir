@@ -14,11 +14,13 @@ else
 	local EventNetService = require(script.Services.EventNetService)
 	local EventRegistry = require(script.Events.EventRegistry)
 	local SplitOrSteal = require(script.Events.SplitOrSteal)
+	local VoteOff = require(script.Events.VoteOff)
 	local RoundManager = require(script.RoundManager)
 	local playerState = PlayerStateService.new()
 	local matchState = MatchStateService.new()
 	local registry = EventRegistry.new()
 	registry:Register(SplitOrSteal)
+	registry:Register(VoteOff)
 	local net = EventNetService.new()
 	local manager = RoundManager.new(playerState, matchState, registry, net)
 

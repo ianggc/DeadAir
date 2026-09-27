@@ -9,7 +9,7 @@ Mandatory companion documents:
 - `PROJECT_STATUS.md` — current build state and next milestone.
 - `docs/MILESTONE_2_PLAN.md` — **mandatory for all Milestone 2 work.** The approved Split or Steal architecture, remote contract, lifecycle, test matrix, and implementation order.
 - `docs/MILESTONE_2_BUILD_SPEC.md` — **mandatory alongside the plan.** Exact config values, wire protocol, type signatures, approved player-facing copy, and test assertions. Where it and the plan disagree, the build spec wins; its §6 lists every correction and why. Milestone 2 is complete; a few of its statements carry in-place "superseded from Milestone 3" labels.
-- `docs/MILESTONE_3_PLAN.md` — **mandatory for all Milestone 3 work.** The approved Vote-Off architecture, product rules, pass structure, and completion gates.
+- `docs/MILESTONE_3_PLAN.md` — **mandatory for all Milestone 3 work.** The approved Vote-Off architecture, product rules, pass structure, and completion gates. Milestone 3 is complete.
 - `docs/MILESTONE_3_BUILD_SPEC.md` — **mandatory alongside the Milestone 3 plan.** Exact config values, protocol extensions, signatures, approved player-facing copy, test assertions, and the production-validation procedure. Where it and the plan disagree, the build spec wins.
 
 ## Project
@@ -83,7 +83,8 @@ The standalone analyzer may warn that file-watcher registration is unavailable; 
 - **Ownership of the non-yield guarantee stays with `RoundManager`.** The network service performs transport validation only (shape, rate limit, active scope, instance token, identity resolution, eligibility). `RoundManager._makeContext` wraps every event input handler in its local `immediate()` before registering it, so a yielding or erroring handler cannot strand the event worker. Do not duplicate or export `immediate()`.
 - Events must publish their result to clients **before** applying eliminations, because the round manager cancels the active event as soon as one or fewer contestants remain.
 - Milestone 1 (foundation) is complete, validated, and committed: shared types/config, match/player state, round lifecycle, event registry/interface, and an internal dummy/test event.
-- Milestone 2 is the Split or Steal vertical slice only — event transport, the minimum `EventContext` extension, the event module, and a minimal client view. Architecture is approved in `docs/MILESTONE_2_PLAN.md`. Do not start the other five events, economy, progression, persistence, or polish inside Milestone 2.
+- Milestone 2 (complete) was the Split or Steal vertical slice only — event transport, the minimum `EventContext` extension, the event module, and a minimal client view. Architecture is approved in `docs/MILESTONE_2_PLAN.md`. Do not start the other five events, economy, progression, persistence, or polish inside Milestone 2.
+- Milestone 3 (complete) added Vote-Off as the second production event with zero changes to RoundManager, EventRegistry, EventNetService and PlayerStateService; see docs/MILESTONE_3_PLAN.md. Do not start the remaining four events, economy, progression, persistence, or polish without an approved milestone plan.
 
 ## Game decisions (Established)
 
@@ -124,6 +125,14 @@ The standalone analyzer may warn that file-watcher registration is unavailable; 
    - Private vote; no self-voting; 15-second voting window.
    - Highest vote total is eliminated.
    - Ties go to a short runoff among tied contestants.
+   - Owner-approved rules (2026-09-24): abstention allowed, with no default or random target.
+   - Zero votes → nobody eliminated.
+   - Exactly one 10-second runoff with the full tied set, all alive contestants voting, fresh ballots, no self-voting.
+   - A repeat tie or zero runoff votes ends cleanly with no elimination.
+   - Private ballots; aggregate totals only at the reveal.
+   - Timings: Announce / Vote / Suspense / Reveal / Runoff = 3 / 15 / 2 / 5 / 10 seconds plus a 5-second buffer, derived timeout 40 seconds.
+   - `MinParticipants = 5` is an entry requirement.
+   - See `docs/MILESTONE_3_PLAN.md` for the implementation architecture.
 
 3. **Mystery Doors**
    - Door count scales with player count.
@@ -254,6 +263,6 @@ Save implementation has its own approval gate. Never claim persistence works unl
 - Final public-facing subtitle/name and trademark/search clearance.
 - Exact full cosmetic catalog.
 - Exact item unlock schedule by level beyond approved categories.
-- Exact event timers/cooldowns that are not explicitly fixed above. Split or Steal's are now Established; the other five events' are not.
+- Exact event timers/cooldowns that are not explicitly fixed above. Split or Steal's and Vote-Off's are now Established; the other four events' are not.
 - Exact Marty's Mercy trigger/eligibility formula where the master plan does not already specify it.
 - Any new event, monetization mechanic, progression track, rarity tier, power-up, currency, or major system not in the approved plan.
