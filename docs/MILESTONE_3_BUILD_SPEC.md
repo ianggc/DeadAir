@@ -1,8 +1,8 @@
 # Dead Air — Milestone 3 Build Spec
 
-Last updated: 2026-09-24
+Last updated: 2026-09-26
 
-Status: **Specification. No code written. Input for implementation.** Baseline `c4cbdd3`. §4 player-facing copy is **OWNER APPROVED** (2026-09-24) — see §4.0.
+Status: **Implemented, validated and closed (2026-09-26).** Originally frozen as specification on 2026-09-24: **Specification. No code written. Input for implementation.** Baseline `c4cbdd3`. §4 player-facing copy is **OWNER APPROVED** (2026-09-24) — see §4.0.
 
 `docs/MILESTONE_3_PLAN.md` is the approved architecture — what to build and why. This document removes the ambiguity: exact values, exact types, exact signatures, exact copy, exact test assertions. Where this document and the plan disagree, **this document wins**.
 
@@ -574,11 +574,43 @@ All **69** existing Milestone 2 scenarios must pass unchanged after every pass. 
 
 **Constraint:** **never run the Studio harness inside the real multi-client session.** Studio local multi-client assigns test players negative `UserId`s, which collide with the harness's synthetic identity space — and `TargetUserId` now keys identity.
 
+**Pass 7 reconciliation (2026-09-26):** the Studio path used in Pass 6 was **Test → Clients and Servers → Local Server → 5 players**. Player1..5 mapped explicitly per instance to UserId -1..-5. The optional six-client session was attempted but is **NOT OBSERVED** (S7: identity queries became unresponsive; no inputs sent; cleaned up). The temporary five-client `MinimumPlayers = 5` was restored and never committed. At closeout, reading `src/shared/Config/GameConfig.luau` verified `MinimumPlayers = 6`; `VoteOff.MinParticipants` remains 5.
+
 ### 11.2 Matrix
 
 Production boot with two events · Vote-Off participant UI · private ballots across clients before the reveal · anonymous lock progress · real target selection · a real plurality elimination · a real runoff · a repeat-tie clean end if practical · real disconnect behaviour · adversarial target submission from a real client console · **two-event alternation observed across consecutive production rounds** · **eligibility divergence observed as the roster shrinks below five** · observer behaviour · countdown agreement across clients · reveal agreement across clients · GUI lifecycle · connection lifecycle by behavioural evidence · respawn during an active event · mobile long-list scrolling with ≥44 px rows and controls clearance · reset and next match · Output free of project warnings and errors.
 
 **Record anything not directly observed as a limitation rather than claiming it.**
+
+### Pass 6 record (2026-09-26)
+
+The original matrix above, including "if practical", remains the frozen requirement. The following records the evidence supplied for Pass 6; Pass 7 did not rerun Studio. Full session evidence, the discarded first S1 run, restoration and all evidence boundaries are in `PROJECT_STATUS.md`, under **Third implementation milestone — complete (Vote-Off)** and **Known limitations — Pass 6 evidence boundaries** (the Pass 7 brief's §2.7 limitations).
+
+| Matrix item | Classification | Evidence / boundary |
+| --- | --- | --- |
+| Production boot with two events | OBSERVED | Pass 5 harness-disabled boot and production registration; S0 clean below six, S1 real production events, no DebugEvent activity. Router construction in S0 is INFERRED from the error-free enabled bootstrap. |
+| Vote-Off participant UI | OBSERVED | S1/S2 real five-client voting; S8 single-client fixtures. |
+| Private ballots across clients before the reveal | OBSERVED | No voter/target pairing or partial tally; aggregate totals only at reveal. |
+| Anonymous lock progress | OBSERVED | Locked carried anonymous progress only; controlled lock sequences. |
+| Real target selection | OBSERVED | S1 P3/P4 real UI clicks; S8 emulator touch selected synthetic final candidate 820024. |
+| A real plurality elimination | OBSERVED | S1 `1:8:8`: P1=2, P2=1, P3=1; only P1 eliminated. |
+| A real runoff | OBSERVED | S2 `1:4:4`: 2–2 tie, one P1/P2 runoff, fresh ballots, 4–1, only P1 eliminated; early resolve about 5.91 s before deadline. |
+| A repeat-tie clean end if practical | OBSERVED | S3 A `1:5:5`: 2–2 repeat tie, no elimination or second runoff, continuation. S3 `1:7:7` also observed a 0–0 runoff ending cleanly. |
+| Real disconnect behaviour | OBSERVED; Runoff/Suspense NOT OBSERVED live / INFERRED | S4 departed voter/target, S5 departed leader and rejected departed target; tally recomputed, event completed below five connected. Runoff/Suspense coverage is from `VoteOffDisconnectDuringRunoff` / `VoteOffDisconnectDuringSuspense`. |
+| Adversarial target submission from a real client console | OBSERVED; spectator cases NOT OBSERVED live / INFERRED | S6 malformed, forged, stale, self, duplicate, wrong-window, cross-action and burst inputs had no trusted effect; valid input recovered. Spectator submission/target coverage is from `VoteOffObserverSubmission` / `VoteOffIneligibleTarget`. |
+| Two-event alternation across consecutive production rounds | OBSERVED | S1 Split → Vote → Split → Vote at `1:1:1`, `1:2:2`, `1:3:3`, `1:4:4`. |
+| Eligibility divergence below five | OBSERVED | S1 at four alive: Split repeated; Vote-Off never appeared. |
+| Observer behaviour | OBSERVED for presentation; Vote-Off spectator submission/target NOT OBSERVED live / INFERRED | S8 observer fixture and Split-or-Steal observer UI; optional six-client S7 NOT OBSERVED. |
+| Countdown agreement across clients | OBSERVED | Identical absolute deadlines. S1-C receipt spread 0.761 s versus ≤0.091 s elsewhere is delivery timing, not deadline disagreement. |
+| Reveal agreement across clients | OBSERVED; exact internal ordering INFERRED | Identical candidate identities and aggregate results; Revealed preceded Ended and eliminations matched. Internal reveal-before-elimination ordering is supported by `VoteOffRevealOrdering`. |
+| GUI lifecycle | OBSERVED within captured checks; continuous zero UI between every round NOT OBSERVED | At most one event UI per client, teardown at match end/fixture end; S8 stale Revealed after Ended did not revive UI and watchdog removed ballot controls after deadline + grace. |
+| Connection lifecycle by behavioural evidence | OBSERVED | Non-duplicated lock sequences and at most one event UI per client. Internal connection counts were not enumerated. |
+| Respawn during an active event | OBSERVED | S1 retained one coherent UI and the later vote counted. |
+| Mobile long-list scrolling with ≥44 px rows and controls clearance | OBSERVED in emulator; physical phone NOT OBSERVED | S8 iPhone 16 Pro Max at 831×360 (supported height ≥360), 24 × 52 px rows, contained scrolling, final candidate readable and emulator touch submitted Vote. Option area 288×109, about two visible rows, meets frozen containment rules. |
+| Reset and next match | OBSERVED; match-2 history reset not proven live | S1 P5 won; match 2 Started on all clients at `2:1:14`. Starting Vote-Off after ending on Split does not prove a history reset; automated support is `ProductionFallbackAndNewMatch` / `FullLoop`. |
+| Output free of project warnings and errors | OBSERVED | Validated runs had none. Expected S4/S5 kick messages; first S8 desktop CorePackages startup timeouts were Roblox startup noise; fresh mobile run had zero. S0 was carried forward from its original run. |
+
+S8 additionally observed long-name reveal fit at 639×479 (`MidnightButterscotch`, 20×`W`; `TextFits = true`, headline height 32 ≤ 40, first row 212.11 below headline band 208.11, five rows fit). Some captures began mid-round; only fully captured rounds support the recorded claims. The final-candidate touch was tool-driven emulator touch; the owner's own tap exercised the same path on Contestant1. Physical-phone validation remains a separate workstream. No evidence classification is upgraded by this closeout.
 
 ---
 
@@ -595,6 +627,22 @@ Production boot with two events · Vote-Off participant UI · private ballots ac
 7. `Config.Match.MinimumPlayers = 6` and `Config.Debug.EnableStudioHarness = false` in the committed tree, with no temporary validation edit remaining and **no `VoteOff.MinParticipants` reduction anywhere**.
 8. **Zero changes to `RoundManager`, `EventRegistry`, `EventNetService` and `PlayerStateService`**, verified by diff. This is the milestone thesis.
 9. Anything unverified is listed explicitly as a known limitation rather than implied to be working.
+
+### Closeout record (2026-09-26)
+
+Pass 7 reconciliation (2026-09-26): the nine gates above retain their original wording. Their evidence is recorded below and in `PROJECT_STATUS.md`; Pass 7's documentation diff stops for Opus review before Ian's checkpoint.
+
+| Gate | Verdict | Evidence |
+| --- | --- | --- |
+| G1 — Static | PASS | Pass 6 checks on unchanged `4e1440f`; Pass 7 brief §6 rerun: StyLua exit 0, Selene 0 errors / 0 warnings / 0 parse errors, pinned luau-lsp 1.70.0 exit 0 with only the watcher-registration warning, `git diff --check` exit 0. See PROJECT_STATUS.md Pass 7 verification record. |
+| G2 — Harness | PASS | Pass 5: 117/0 in 667.2270632 s on the working tree over `62bcf29`, committed unchanged as `4e1440f`. Prior Pass 4: 113/0 in 659.369 s. Not rerun in Pass 6/7 because source is unchanged. |
+| G3 — Production registration | PASS | Pass 5 both events registered, harness-disabled boot clean below minimum, DebugEvent excluded; Pass 6 S0/S1 no DebugEvent activity. |
+| G4 — Single-client | PASS with stated evidence boundaries | S0 OBSERVED one real player below minimum six, no event/DebugEvent activity, zero event GUIs, no project errors/warnings; router construction INFERRED. S8 fixtures OBSERVED. |
+| G5 — Five-client | PASS | S1–S5 OBSERVED private ballots, real runoff, two-event alternation and disconnect resolution. Full record in PROJECT_STATUS.md. |
+| G6 — Adversarial | PASS with stated evidence boundaries | S6 OBSERVED no forged input with any trusted effect. Spectator submission/target remains NOT OBSERVED live / INFERRED from named harness scenarios. |
+| G7 — Config | PASS | Read GameConfig at Pass 7: MinimumPlayers 6, Match.StageDelaySeconds 0, EnableStudioHarness false, Scenario "All", VoteOff.MinParticipants 5. Source unchanged from HEAD; no temporary flag or Vote-Off minimum reduction. |
+| G8 — Protected core | PASS | `git diff c4cbdd3 HEAD -- src/server/RoundManager.luau src/server/Events/EventRegistry.luau src/server/Services/EventNetService.luau src/server/Services/PlayerStateService.luau` → EMPTY, exit 0; working-tree src diff also empty. |
+| G9 — Limitations | PASS | Explicit OBSERVED / INFERRED / NOT OBSERVED / DEFERRED boundaries in PROJECT_STATUS.md, including physical phone, Runoff/Suspense departures, spectator attacks, internal ordering/counts, inter-round GUI checks and match-2 history reset. |
 
 ---
 

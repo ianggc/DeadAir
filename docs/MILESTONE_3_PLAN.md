@@ -1,8 +1,8 @@
 # Dead Air — Milestone 3 Architecture Plan
 
-Last updated: 2026-09-24
+Last updated: 2026-09-26
 
-Status: **Approved architecture. Not implemented.** Frozen from the Milestone 3 architecture proposal and the owner decisions of 2026-09-24. Baseline: `c4cbdd3` (Milestone 2 formally closed).
+Status: **Approved architecture. Implemented, validated and closed (2026-09-26).** Frozen from the Milestone 3 architecture proposal and the owner decisions of 2026-09-24. Baseline: `c4cbdd3` (Milestone 2 formally closed).
 
 Read `AGENTS.md` for operating rules, `docs/MASTER_GAME_PLAN.md` for game design, `PROJECT_STATUS.md` for current build state, and **`docs/LORE_BIBLE.md` before writing any player-facing text** — it is authoritative for narrative canon. This document is the implementation contract for Milestone 3 only.
 
@@ -210,6 +210,8 @@ Passes 1–3 are server- and shared-verifiable. Stopping after pass 3 leaves a c
 ---
 
 ## 10. Completion gates
+
+All gates satisfied — see build spec §12 closeout record and PROJECT_STATUS.md.
 
 Milestone 3 may not be described as complete until every condition in build spec §12 is satisfied, each claim naming its evidence. In summary:
 
